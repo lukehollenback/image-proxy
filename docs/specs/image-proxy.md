@@ -1,0 +1,305 @@
+# Image Proxy Spec
+
+Status → draft, not yet implemented. This spec is the single source of truth for the image proxy's behavior. Code and tests cite its sections (`§5.3`) and acceptance-criterion ids (`AC-T7`).
+
+## 1. Goals and Non-Goals
+
+### 1.1 Goals
+
+- **Transform images by URL.** A page, README, or email references `https://image-proxy.lukehollenback.me/{options}/{source-url}` and gets back the source image with rounded corners, resizing, and format or quality changes applied, with no build step. The primary use case is rounded corners on images in GitHub READMEs, where GitHub strips `style` attributes and CSS `border-radius` is unavailable.
+- **Cache well everywhere.** Every successful response is cacheable by browsers, GitHub's image proxy (camo), email image proxies, and Cloudflare's edge, so a given transform runs rarely.
+- **Be fast and cheap.** Rust compiled to WebAssembly on Cloudflare Workers. A cache hit fetches nothing upstream and decodes nothing. Target (measured by the verify skill, not an acceptance criterion) → a 1600×900 PNG with `w=800,r=16` transforms in under 50 ms of Worker CPU.
+- **Be safe on a personal domain.** It fetches only from allowlisted sources and only ever returns images or short plain-text errors.
+
+### 1.2 Non-Goals
+
+- **Running on the Workers Free plan.** Its 10 ms CPU limit per request is too small for decoding and re-encoding images (see Appendix A, D1).
+- **Proxying arbitrary hosts.** An open proxy lets anyone serve abusive images from `lukehollenback.me` and damages the domain's reputation with spam filters and safe-browsing lists (D4).
+- **Signed URLs.** Deferred → the allowlist covers hand-written markdown. Add them when a non-allowlisted source is needed (D4).
+- **Forwarding client request headers upstream.** Forwarding cookies or credentials to third-party origins leaks them, and GitHub's and email providers' image proxies strip them anyway (D5).
+- **Choosing the format from the `Accept` header.** Image proxies in front of this service make `Accept` unreliable, and `Vary: Accept` fragments caches. Format is an explicit option instead (D6).
+- **Lossy WebP and AVIF output.** The pure-Rust WebP encoder is lossless-only, pure-Rust AVIF encoding is slow, and C codecs are painful to build for `wasm32-unknown-unknown`. Revisit if output size becomes a problem.
+- **Transforming animated images.** Per-frame processing multiplies CPU cost. Animated sources are redirected to the original (§7, D8).
+- **Rasterizing SVG sources.** It adds bundle size and CPU for little gain. SVG sources are redirected to the original, and the proxy never serves SVG from its own origin (D11).
+- **User-supplied shaders or code.** It's a denial-of-service and security risk. Fixed effects such as blur, grayscale, and drop shadow are future additions, each with new criteria.
+- **Color management.** Output carries no ICC profile. Wide-gamut sources may shift slightly in color. Revisit if it shows up in practice.
+- **Revalidating sources against their origin.** Fixed TTLs plus the `v` cache-busting option are enough (D10).
+
+## 2. Architecture
+
+### 2.1 Hosting
+
+The service is one Cloudflare Worker on the Workers Paid plan, bound to the custom domain `image-proxy.lukehollenback.me`. It caches results in the Workers Cache API (`caches.default`) of the data center that serves the request.
+
+### 2.2 Crates
+
+A Cargo workspace with two crates:
+
+- `crates/core` → all behavior in this spec: URL and option parsing (§3), source policy (§4), transforms (§5), response headers and caching decisions (§6), and errors (§7). It is plain Rust with no Workers dependency. It reaches the network and the cache only through two traits, `Fetcher` and `ResponseCache`, so tests run natively with `cargo test` against in-memory fakes.
+- `crates/worker` → a thin `workers-rs` entry point that implements `Fetcher` with Workers `fetch` and `ResponseCache` with the Cache API, reads configuration (§2.3), and hands each request to the core handler. It contains no behavior beyond that glue.
+
+### 2.3 Configuration
+
+Configuration comes from Worker variables in `wrangler.toml`.
+
+`ALLOWED_SOURCES` is a comma-separated list of allowlist entries (§4.1). The initial value:
+
+```
+raw.githubusercontent.com/lukehollenback/,
+github.com/lukehollenback/,
+github.com/user-attachments/,
+private-user-images.githubusercontent.com,
+avatars.githubusercontent.com,
+lukehollenback.me,
+*.lukehollenback.me
+```
+
+Acceptance criteria:
+
+- **AC-C1** → When `ALLOWED_SOURCES` is missing or empty, every request except `GET /` returns 500 with a body that names `ALLOWED_SOURCES`.
+- **AC-C2** → When an `ALLOWED_SOURCES` entry is malformed (empty after trimming, contains a scheme, port, query, or a wildcard anywhere but a leading `*.`), every request except `GET /` returns 500 with a body that quotes the bad entry.
+
+## 3. Request URL
+
+### 3.1 Shape
+
+A request path is `/{options}/{source}`. The first path segment is the options segment (§3.3). Everything after it, plus the request's query string, is the source (§3.2). The proxy never reads its own options from the query string, so a source URL's query string passes through untouched.
+
+- **AC-U1** → `GET /` returns 200 `text/plain` usage text that lists the options in §3.3.
+- **AC-U2** → A path with an options segment but no source (`/r=16` or `/r=16/`) returns 404 `text/plain` with the usage text.
+- **AC-U3** → For `/r=16/https://avatars.githubusercontent.com/u/1?v=4`, the source URL is `https://avatars.githubusercontent.com/u/1?v=4`, including the query string.
+
+### 3.2 Source URL
+
+The source is an absolute `https` URL, written either raw or percent-encoded. It is parsed with WHATWG URL rules, which resolve dot segments (`..`, `%2e%2e`) before any allowlist check (§4.1).
+
+- **AC-U4** → A raw source that starts with `https://` is used as written.
+- **AC-U5** → A raw source that starts with `https:/` followed by a character other than `/` is repaired to `https://`, because some intermediaries collapse `//` in paths.
+- **AC-U6** → A source that starts with `https%3A` (case-insensitive) is percent-decoded once and then parsed. If the request also carries a query string, the response is 400, because it is ambiguous which URL the query belongs to.
+- **AC-U7** → A source using `http://` or any other scheme returns 400 with a body that says only `https` sources are accepted.
+- **AC-U8** → A source with user info (`https://user:pass@host/`) or an explicit port other than 443 returns 400.
+- **AC-U9** → A source that cannot be parsed as a URL returns 400.
+
+### 3.3 Options
+
+The options segment is either `_`, meaning no options, or a comma-separated list of `key=value` pairs. Keys have a short form and a long alias. The two are interchangeable.
+
+| Key | Alias | Values | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `w` | `width` | integer 1–4096 | source width | Output width in CSS pixels (§5.2). |
+| `h` | `height` | integer 1–4096 | source height | Output height in CSS pixels (§5.2). |
+| `fit` | `fit` | `contain`, `cover`, `fill` | `contain` | How `w` and `h` are both honored (§5.2). |
+| `filter` | `filter` | `lanczos3`, `mitchell`, `catmull-rom`, `bilinear`, `hamming`, `gaussian`, `box`, `nearest` | `lanczos3` | Resampling algorithm (§5.2). |
+| `dpr` | `dpr` | number 1–4, at most two decimals | `1` | Device pixel ratio. Multiplies `w`, `h`, and a pixel `r` (§5.2, §5.3). |
+| `r` | `radius` | integer 0–4096 (pixels) or `<n>p` with n 0–50 (percent of the shorter side) | `0` | Corner radius (§5.3). |
+| `bg` | `background` | 3- or 6-digit hex RGB, no `#` | none | Flatten onto this color (§5.4). |
+| `f` | `format` | `auto`, `png`, `jpeg`, `webp` | `auto` | Output format (§5.5). |
+| `q` | `quality` | integer 1–100 | `85` | JPEG quality (§5.5). |
+| `v` | `version` | 1–32 characters of `[A-Za-z0-9._-]` | none | Cache-busting token. It affects only the cache key (§6.2). |
+
+- **AC-U10** → `/_/{source}` is a request with no options.
+- **AC-U11** → An unknown key returns 400 with a body that names the key.
+- **AC-U12** → A key given twice, including once as its short form and once as its alias, returns 400.
+- **AC-U13** → A value outside its range or not in its enumeration returns 400 with a body that names the key and its accepted values.
+- **AC-U14** → An empty options segment (`//https://…`) or a pair without `=` returns 400.
+- **AC-U15** → `w` or `h` multiplied by `dpr` and rounded to the nearest integer above 4096 returns 400.
+- **AC-U16** → `q` with `f=png` or `f=webp` returns 400, because those formats have no quality setting here.
+- **AC-U17** → `f=jpeg` with `r` above 0 and no `bg` returns 400 with a body saying JPEG cannot hold transparent corners and suggesting `bg`.
+
+### 3.4 Canonical Form
+
+Every request maps to one canonical URL: the request's origin, then `/{canonical-options}/{source}`. Canonical options use short keys, drop options equal to their defaults, sort by key, and become `_` when none remain. The source is serialized by the WHATWG URL serializer.
+
+- **AC-U18** → `/radius=16,w=800/{s}`, `/w=800,r=16/{s}`, and `/r=16,fit=contain,w=800/{s}` share the canonical URL `/r=16,w=800/{s}`.
+- **AC-U19** → `/r=0/{s}` and `/_/{s}` share the canonical URL `/_/{s}`.
+
+## 4. Source Policy and Fetching
+
+### 4.1 Allowlist
+
+Each `ALLOWED_SOURCES` entry is one of:
+
+- `host` → matches exactly that host, any path.
+- `*.domain` → matches any subdomain of `domain`, but not `domain` itself.
+- `host/path-prefix/` → matches that host when the URL path starts with the prefix. The prefix ends with `/`, so `/lukehollenback/` does not match `/lukehollenbacker/`.
+
+Hosts match case-insensitively. Paths match case-sensitively after dot-segment resolution.
+
+- **AC-S1** → A source whose host and path match no entry returns 403 with a body that names the host.
+- **AC-S2** → With the entry `raw.githubusercontent.com/lukehollenback/`, the source `https://raw.githubusercontent.com/lukehollenback/x/main/a.png` is allowed, and `https://raw.githubusercontent.com/someoneelse/x/main/a.png` returns 403.
+- **AC-S3** → With the same entry, `https://raw.githubusercontent.com/lukehollenback/../evil/a.png` resolves to `/evil/a.png` and returns 403.
+- **AC-S4** → With the entry `*.lukehollenback.me`, `https://cdn.lukehollenback.me/a.png` is allowed and `https://lukehollenback.me/a.png` is not, unless `lukehollenback.me` is its own entry.
+- **AC-S5** → A source whose host equals the proxy's own request host returns 403, even when an allowlist entry matches it, so the proxy never fetches itself.
+- **AC-S6** → A source whose host is an IP literal returns 403.
+
+### 4.2 Fetching
+
+The proxy fetches the source with `GET`, following redirects manually.
+
+- **AC-S7** → The upstream request carries only `User-Agent: image-proxy (+https://image-proxy.lukehollenback.me)` and `Accept: image/png,image/jpeg,image/gif,image/webp,image/*;q=0.8`. No header from the client request is forwarded (D5).
+- **AC-S8** → On a 301, 302, 303, 307, or 308 response with a `Location` header, the proxy resolves `Location` against the current URL, applies every check in §3.2 and §4.1 to it, and fetches it. A redirect target that fails a check returns the same status that check gives for a direct request.
+- **AC-S9** → A fourth redirect in one request returns 502.
+- **AC-S10** → An upstream 404 or 410 returns the same status to the client.
+- **AC-S11** → Any other upstream status except 200, or a network failure, returns 502.
+- **AC-S12** → When the whole upstream exchange, redirects included, takes more than 10 seconds, the response is 504.
+
+### 4.3 Validating the Source Image
+
+The proxy identifies the source format by its leading bytes, never by the upstream `Content-Type`, with one exception for SVG below.
+
+- **AC-S13** → A source body larger than 20 MiB returns 422. When `Content-Length` declares more than 20 MiB, the body is not read.
+- **AC-S14** → PNG, JPEG, GIF, and WebP sources are supported.
+- **AC-S15** → AVIF, HEIC, BMP, TIFF, and ICO sources (recognized by their leading bytes) and SVG sources (recognized by an upstream `Content-Type` of `image/svg+xml` or a body starting with `<svg` or `<?xml`) are recognized but unsupported, and redirect per §7.
+- **AC-S16** → A source that is not a recognized image returns 422 with a body saying the source is not a supported image.
+- **AC-S17** → A supported source whose header declares more than 50 megapixels, or a width or height above 16384, returns 422 without allocating its pixel buffer.
+- **AC-S18** → A supported source that fails to decode returns 422.
+
+## 5. Transforms
+
+### 5.1 Pipeline
+
+When any option other than `v` is present, the proxy transforms the source in this order: decode → apply EXIF orientation → resize (§5.2) → round corners (§5.3) → flatten onto background (§5.4) → encode (§5.5). With no such option, it passes the source through (§5.6).
+
+- **AC-T1** → A JPEG with EXIF orientation 6 (rotate 90°) is rotated before resizing, so `w=100` applies to the upright image's width.
+- **AC-T2** → Transformed output contains no EXIF, XMP, or ICC metadata.
+
+### 5.2 Resize
+
+`w`, `h`, and a pixel `r` are CSS pixels. The proxy multiplies each by `dpr` and rounds to the nearest integer, with a minimum of 1, to get output pixels.
+
+- With neither `w` nor `h`, the output keeps the source size.
+- With only one of them, the other follows the source's aspect ratio. `fit` has no effect.
+- With both:
+  - `contain` → scales the image to fit inside `w`×`h`, preserving aspect ratio. The output is the scaled image, not padded, so one side may be smaller than requested.
+  - `cover` → scales the image to fill `w`×`h`, preserving aspect ratio, and crops the overflow equally from both sides. The output is exactly `w`×`h`.
+  - `fill` → stretches the image to exactly `w`×`h`.
+- Upscaling is allowed. The caller asked for that size.
+
+The resample uses the `filter` algorithm, with alpha premultiplied during resampling.
+
+- **AC-T3** → `w=800` on a 1600×900 source yields 800×450.
+- **AC-T4** → `w=400,dpr=2` on a 1600×900 source yields 800×450.
+- **AC-T5** → `w=400,h=400,fit=contain` on a 1600×900 source yields 400×225.
+- **AC-T6** → `w=400,h=400,fit=cover` on a 1600×900 source yields 400×400 cropped from the horizontal center.
+- **AC-T7** → `w=400,h=400,fit=fill` on a 1600×900 source yields 400×400.
+- **AC-T8** → Downscaling an image whose left half is opaque white and whose right half is fully transparent black yields no partially transparent pixel with any RGB channel below 250, so there are no dark halos.
+- **AC-T9** → Each `filter` value produces output (no filter is rejected after parsing), and with `nearest` every output pixel equals some source pixel exactly.
+
+### 5.3 Rounded Corners
+
+The radius applies to the output image after resizing, in output pixels. A pixel `r` is multiplied by `dpr`. A percent `r` (`10p`) is that percentage of the output's shorter side. The radius is clamped to half the shorter side, so `r=50p` gives a circle on a square image and a pill on a rectangle.
+
+Each pixel's alpha is multiplied by how much of that pixel the rounded rectangle covers, computed analytically or by supersampling at 4×4 or finer, so corners are anti-aliased.
+
+- **AC-T10** → With `r=16` on a 200×100 opaque image, pixel (0,0) has alpha 0, pixel (100,50) is unchanged, and some pixel on the corner arc has alpha strictly between 0 and 255.
+- **AC-T11** → Every pixel outside the four r×r corner squares is byte-for-byte unchanged by rounding.
+- **AC-T12** → `r=16,dpr=2` rounds with a 32-pixel radius.
+- **AC-T13** → `r=50p` on a 100×100 image has alpha 0 at (0,0), (99,0), (0,99), and (99,99) alpha of at least 250 at (50,0) and (0,50), and alpha 255 at (50,50).
+- **AC-T14** → `r=500` on a 100×40 image rounds with a 20-pixel radius.
+
+### 5.4 Background
+
+With `bg`, the image is composited over that opaque color after rounding, so the output is fully opaque and the corners take the background color.
+
+- **AC-T15** → `r=16,bg=fff` on an opaque image yields pixel (0,0) equal to white with alpha 255.
+- **AC-T16** → `bg=000` on a fully transparent source yields an all-black opaque image.
+
+### 5.5 Output Format
+
+- `f=auto` → JPEG when the source is JPEG and the output is fully opaque. Otherwise PNG, which keeps screenshots and text crisp (D9).
+- `f=png` → PNG.
+- `f=jpeg` → baseline JPEG at quality `q`. A source with transparency and no `bg` is flattened onto white, because JPEG has no alpha channel.
+- `f=webp` → lossless WebP.
+
+Acceptance criteria:
+
+- **AC-T17** → `f=auto` on a JPEG source with `w=100` yields JPEG.
+- **AC-T18** → `f=auto` on a JPEG source with `r=16` yields PNG.
+- **AC-T19** → `f=auto` on an opaque PNG source with `w=100` yields PNG.
+- **AC-T20** → `f=auto` on a WebP or static GIF source yields PNG.
+- **AC-T21** → `f=jpeg,q=50` yields a smaller body than `f=jpeg,q=95` for the same photographic source.
+- **AC-T22** → `f=jpeg` on a source with transparent pixels and no `bg` yields white where the source was fully transparent.
+- **AC-T23** → `f=webp` yields a WebP that decodes to exactly the same pixels as the PNG output for the same request.
+
+### 5.6 Passthrough
+
+With no options, or only `v`, the proxy returns the source bytes unchanged. That includes animated GIF, animated WebP, and APNG sources, after the source validation in §4.3.
+
+- **AC-T24** → `/_/{png-source}` returns a body byte-for-byte equal to the source, with `Content-Type: image/png`.
+- **AC-T25** → `/_/{animated-gif-source}` returns the animated GIF unchanged.
+
+## 6. Responses and Caching
+
+### 6.1 Success Headers
+
+Every 200 response carries:
+
+- `Content-Type` → `image/png`, `image/jpeg`, `image/gif`, or `image/webp`, matching the body.
+- `Content-Length`.
+- `Cache-Control: public, max-age=86400, stale-while-revalidate=604800`.
+- `ETag` → a strong tag derived from the body bytes.
+- `X-Content-Type-Options: nosniff`.
+- `Content-Security-Policy: default-src 'none'; sandbox`.
+- `Access-Control-Allow-Origin: *`.
+- `Cross-Origin-Resource-Policy: cross-origin`.
+- `X-Cache` → `HIT` or `MISS` (§6.2).
+
+It carries no `Set-Cookie` and no `Vary`.
+
+- **AC-R1** → A 200 response has every header listed above with the stated values, and neither `Set-Cookie` nor `Vary`.
+- **AC-R2** → Two requests with the same canonical URL and the same source bytes return the same `ETag`, and different output bytes give different `ETag` values.
+
+### 6.2 Edge Cache
+
+The cache key is the canonical URL (§3.4). Only 200 responses are stored. They are stored after the response is built, without delaying it.
+
+- **AC-R3** → A request whose canonical URL is in the cache is served from it with `X-Cache: HIT`, and the fetcher is not called.
+- **AC-R4** → A request whose canonical URL is not in the cache fetches the source, stores the result, and returns `X-Cache: MISS`.
+- **AC-R5** → Requests that differ only in option order, aliases, or default-valued options (AC-U18) share one cache entry.
+- **AC-R6** → Requests that differ only in `v` use different cache entries.
+- **AC-R7** → Error responses and redirects are never stored.
+
+### 6.3 Conditional Requests
+
+- **AC-R8** → A request with an `If-None-Match` that contains the response's `ETag`, or `*`, returns 304 with `ETag` and `Cache-Control` and no body. This holds for both cache hits and misses.
+
+### 6.4 Methods
+
+- **AC-R9** → `HEAD` returns the same status and headers as `GET` for the same URL, with no body.
+- **AC-R10** → Any other method returns 405 with `Allow: GET, HEAD`.
+
+## 7. Errors
+
+Errors are `text/plain; charset=utf-8` with a one-line body that says what went wrong and, where it helps, what to change. They carry `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, and `Access-Control-Allow-Origin: *`.
+
+| Status | When |
+| --- | --- |
+| 302 | The source is a valid image the proxy cannot transform: an animated source when transforms are requested, or a recognized but unsupported format (AC-S15). `Location` is the final source URL after redirects, so the original still displays. Carries `Cache-Control: public, max-age=3600` instead of `no-store`. |
+| 400 | Malformed options or source URL (§3). |
+| 403 | Source not allowed (§4.1). |
+| 404 | No source in the path (AC-U2), or the upstream returned 404 (AC-S10). |
+| 405 | Method not allowed (AC-R10). |
+| 410 | The upstream returned 410 (AC-S10). |
+| 422 | The source is too large, not an image, or corrupt (§4.3). |
+| 500 | Misconfiguration (§2.3). |
+| 502 | Upstream failure or too many redirects (§4.2). |
+| 504 | Upstream timeout (AC-S12). |
+
+- **AC-E1** → An animated GIF source with `r=16` returns 302 to the source URL with `Cache-Control: public, max-age=3600`.
+- **AC-E2** → When the source redirected before the proxy found it unsupported, the 302 `Location` is the final URL, not the original.
+- **AC-E3** → Every error response other than 302 has the `Content-Type`, `Cache-Control`, `X-Content-Type-Options`, and `Access-Control-Allow-Origin` headers listed above.
+- **AC-E4** → An error response body never echoes more than 200 characters of request input, so the proxy cannot be used to serve attacker-chosen text.
+
+## Appendix A. Resolved Decisions
+
+- **D1. Workers Paid, not Free (2026-12-20).** The Free plan's 10 ms of CPU per request cannot fit image decode and encode. Paid costs $5 a month and allows up to 5 minutes per request, with 30 million CPU-ms included each month.
+- **D2. Rust on Workers, not the Cloudflare Images binding.** Cloudflare Images can round corners with overlay masks and is cheap at low volume. But it offers no choice of resampling algorithms and no path to custom effects, and its binding is shaped for JavaScript. Rust gives full control and fits the CPU budget.
+- **D3. Options in the path before the source, not in a query string.** A source URL's own query string would make a trailing `?options` ambiguous. Options first and source last keeps the source verbatim, as imgproxy and Cloudflare Images do.
+- **D4. Allowlist instead of an open proxy, with signed URLs deferred.** Hand-written README markdown can't easily carry signatures, and the allowlist covers the primary use case. Entries can be path-scoped so that `raw.githubusercontent.com` is limited to the owner's own repositories. `github.com/user-attachments/` and `avatars.githubusercontent.com` are not owner-scoped. That's accepted, because both serve only GitHub-hosted uploads and avatars.
+- **D5. Client headers are not forwarded.** Forwarding cookies or authorization to third-party origins leaks them, and the image proxies in front of this service strip them anyway.
+- **D6. Explicit format, no `Accept` negotiation.** See §1.2.
+- **D7. Radius in output pixels after resizing, scaled by `dpr`.** A 2400-pixel screenshot shown at 800 pixels would otherwise get corners a third the intended size. Callers think in display pixels.
+- **D8. Valid but untransformable images redirect to the source.** A README still shows the original image, just without the transform. Broken or disallowed requests still fail loudly, and redirects go only to sources that passed the allowlist, so the proxy is never an open redirector.
+- **D9. `f=auto` keeps PNG for non-JPEG sources.** Turning PNG screenshots into JPEG would blur text.
+- **D10. TTL caching with the `v` option, no origin revalidation.** It's simpler and cheaper. A changed source shows up within a day, or immediately with a new `v`. GitHub's camo has its own cache, which `v` also busts because it changes the URL.
+- **D11. Never serve SVG from the proxy's origin.** SVG can carry script. Even with a sandbox CSP, the safest SVG is one the proxy never serves.
