@@ -1,0 +1,21 @@
+# Rust build output.
+/target/
+
+# Workers build output and local state.
+/build/
+/.wrangler/
+/node_modules/
+
+# Local configuration and secrets.
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+.env
+.env.*
+
+# IDE and OS files.
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
