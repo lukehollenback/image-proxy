@@ -168,14 +168,14 @@ The proxy identifies the source format by its leading bytes, never by the upstre
 - **AC-S14** → PNG, JPEG, GIF, and WebP sources are supported.
 - **AC-S15** → AVIF, HEIC, BMP, TIFF, and ICO sources (recognized by their leading bytes) and SVG sources (recognized by an upstream `Content-Type` of `image/svg+xml` or a body starting with `<svg` or `<?xml`) are recognized but unsupported, and redirect per §7.
 - **AC-S16** → A source that is not a recognized image returns 422 with a body saying the source is not a supported image.
-- **AC-S17** → A supported source whose header declares more than 16 megapixels, or a width or height above 16384, returns 422 without allocating its pixel buffer. Workers have 128 MB of memory, and a 16-megapixel image is 64 MB once decoded (D14).
+- **AC-S17** → A supported source returns 422, before its pixel buffer is allocated, when it declares a width or height above 16384 or when the pixels the proxy would decode exceed 16 megapixels. The pixels decoded are the source's own size, or its reduced size when §5.7 decodes it smaller. A baseline JPEG or non-interlaced PNG may declare up to 100 megapixels, as long as its reduced size is within 16. A progressive JPEG counts its full size even when decoded smaller, because its decoder holds every coefficient at full size (D14).
 - **AC-S18** → A supported source that fails to decode returns 422.
 
 ## 5. Transforms
 
 ### 5.1 Pipeline
 
-When any option other than `v` is present, the proxy transforms the source in this order: decode → apply EXIF orientation → resize (§5.2) → round corners (§5.3) → flatten onto background (§5.4) → encode (§5.5). With no such option, it passes the source through (§5.6).
+When any option other than `v` is present, the proxy transforms the source in this order: decode, at reduced size where §5.7 allows → apply EXIF orientation → resize (§5.2) → round corners (§5.3) → flatten onto background (§5.4) → encode (§5.5). With no such option, it passes the source through (§5.6).
 
 - **AC-T1** → A JPEG with EXIF orientation 6 (rotate 90°) is rotated before resizing, so `w=100` applies to the upright image's width.
 - **AC-T2** → Transformed output contains no EXIF, XMP, or ICC metadata.
@@ -245,6 +245,23 @@ With no options, or only `v`, the proxy returns the source bytes unchanged. That
 
 - **AC-T24** → `/_/{png-source}` returns a body byte-for-byte equal to the source, with `Content-Type: image/png`.
 - **AC-T25** → `/_/{animated-gif-source}` returns the animated GIF unchanged.
+
+### 5.7 Decoding at Reduced Size
+
+When the output is much smaller than the source, the proxy doesn't decode every source pixel at full size. It first computes the output size and crop from the source's full, upright size (§5.2), so decoding smaller never changes the output's size. Then it picks a reduction factor → the largest whole number that leaves the decoded region at least twice the output's size on each axis, so the final resample still has detail to work with (D17). The region is the crop for `fit=cover` and the whole image otherwise.
+
+- JPEG → decoded at 1/2, 1/4, or 1/8 scale by the decoder's reduced inverse DCT, the smallest of those the factor allows. This is shrink-on-load.
+- Non-interlaced PNG → streamed a row at a time, with each k×k block of source pixels averaged into one pixel, alpha premultiplied, where k is the factor. The full-size image is never in memory.
+- Interlaced PNG, GIF, and WebP → decoded at full size.
+- `filter=nearest` → decoded at full size, so every output pixel is still a source pixel (AC-T9).
+
+Acceptance criteria:
+
+- **AC-T27** → A 1600×1200 baseline JPEG is decoded at 1/2 scale (800×600) for `w=400`, at 1/8 scale (200×150) for `w=100`, and at full size for `w=500`.
+- **AC-T28** → A non-interlaced 1000×600 PNG is decoded as 200×120 for `w=100`, by 5×5 block averages.
+- **AC-T29** → For `w`, `fit=contain`, and `fit=cover` requests, a reduced decode yields the same output size as a full-size decode, and its pixels differ from the full-size result by a mean of at most 3 levels per channel.
+- **AC-T30** → `filter=nearest`, an interlaced PNG, a GIF, and a WebP are decoded at full size, whatever the output size.
+- **AC-T31** → AC-T8 holds through PNG block averaging → shrinking the half-white, half-transparent image tenfold leaves no partially transparent pixel with any RGB channel below 250.
 
 ## 6. Responses and Caching
 
@@ -322,7 +339,8 @@ Errors are `text/plain; charset=utf-8` with a one-line body that says what went 
 - **D10. TTL caching with the `v` option, no origin revalidation.** It's simpler and cheaper. A changed source shows up within a day, or immediately with a new `v`. GitHub's camo has its own cache, which `v` also busts because it changes the URL.
 - **D11. Never serve SVG from the proxy's origin.** SVG can carry script. Even with a sandbox CSP, the safest SVG is one the proxy never serves.
 - **D12. Configuration is per deployment, with no default allowlist (2026-12-20).** The repository is public so others can deploy their own instance. A committed allowlist would either point at one person's sources or, if empty-means-everything, make every fresh deployment an open proxy. Requiring `ALLOWED_SOURCES` fails fast instead. Dashboard variables with `keep_vars = true` keep deployment values out of the repository and survive Git-connected deploys.
-- **D14. Sources are capped at 16 megapixels (2026-12-20).** A Worker has 128 MB of memory for everything, including the source bytes, the decoded pixels, and resize buffers. Decoding to 8-bit RGB and resizing before adding an alpha channel keeps a 16-megapixel source well inside that. Most phone photos are 12 megapixels.
+- **D14. Decoding is capped at 16 megapixels (2026-12-20).** A Worker has 128 MB of memory for everything, including the source bytes, the decoded pixels, and resize buffers. Decoding to 8-bit RGB and resizing before adding an alpha channel keeps a 16-megapixel decode well inside that. Most phone photos are 12 megapixels. The cap applies to what is decoded, not to what the source declares, so a larger baseline JPEG or non-interlaced PNG still works when the output is small enough to decode it smaller (§5.7). A progressive JPEG's decoder keeps a 16-bit coefficient for every source sample until the last scan, so it can't benefit, and counts its full size.
 - **D15. PNG output uses fast compression (2026-12-20).** Measured on a 3840×1725 photo: `w=800,r=16` takes 50 ms natively instead of 152 ms with default compression, for 4.5% more bytes. Full-size `r=16` takes about 0.1 s instead of 2.1 s, for 22% more bytes. Outputs are cached, but a slow first request costs latency and CPU on every cache miss at every edge.
 - **D16. Deploys from GitHub Actions are opt-in per repository (2026-12-20).** The deploy job is gated on an Actions variable rather than a secret, because GitHub can't evaluate secrets in a job's `if`. The account ID isn't sensitive, so it doubles as the opt-in switch. `ALLOWED_SOURCES` may come from GitHub or the dashboard, so deployers who prefer configuration in the repository's settings and those who prefer the dashboard are both served, and neither puts values in the repository's files.
+- **D17. Reduced-size decoding keeps a 2× margin and stops at 100 megapixels (2026-12-20).** Decoding straight to the output size would be fastest, but the result would be only as sharp as the reduced decode, a box-like filter. Leaving at least twice the output size lets the requested `filter` do the final resample, which is the same trade Pillow makes with its default `reducing_gap` of 2. PNG uses whole-number block averages because they need one accumulator row, whatever the source's height. The 100-megapixel ceiling bounds the CPU a small, highly compressed source can demand, since every row still has to be inflated.
 - **D13. Licensed MIT OR Apache-2.0 (2026-12-20).** It's the Rust ecosystem's convention. MIT keeps reuse simple, and Apache-2.0 adds an explicit patent grant for those who want it.
