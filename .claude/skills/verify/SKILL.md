@@ -54,11 +54,15 @@ npx -y wrangler@4 dev --port 8787 --ip 127.0.0.1
 
 ## Performance
 
-`cargo run --release -p image-proxy-core --example profile -- <image> [options]` times the pipeline natively. WebAssembly in workerd runs about two to three times slower. Reference points (2026-12-20, fast PNG compression, spec D15): a 3840×1725 JPEG with `w=800,r=16` takes about 43 ms natively and 0.17 s end to end in local workerd including the fetch. The same image with `r=16` at full size takes about 0.12 s natively.
+`cargo run --release -p image-proxy-core --example profile -- <image> [options]` times the pipeline natively and reports the best of 7 runs. WebAssembly in workerd runs about two to three times slower. Reference points (2026-12-20, spec D15 and D17): a 3840×1725 JPEG with `w=800,r=16` takes about 34 ms natively and 0.17 s end to end in local workerd including the fetch, and with `w=200,r=16` about 18 ms. A 7680×3450 JPEG with `w=800,r=16` takes about 82 ms. The README's Big Images table has the full set.
+
+To compare against the previous commit, build the profiler in a worktree of it (`git worktree add <dir> HEAD~1`), copy the current `examples/profile.rs` in, and run both on the same files. ImageMagick's `convert` is installed and makes test sources: `-interlace JPEG` for progressive, `-sampling-factor 1x1` for 4:4:4, and `-resize 200%` for big ones.
 
 ## Learned the Hard Way
 
 - **`.dev.vars` is read only at startup.** Restart `wrangler dev` after editing it, or requests keep the old allowlist.
 - **Cargo's resolver honors `rust-version`.** With `resolver = "3"`, a low `rust-version` silently holds dependencies back. A `rust-version` of 1.85 kept `worker` at 0.8, which `worker-build` 0.9 refuses to build. Keep `rust-version` at the toolchain actually used.
-- **Wikimedia returns 429 to `curl`'s default User-Agent** but serves the Worker's fetch. Its original-size files are often over 16 megapixels and correctly return 422. Use its `/thumb/…/1280px-…` URLs for realistic photo tests.
+- **Wikimedia returns 429 to `curl`'s default User-Agent** but serves the Worker's fetch. Its original-size files are often over 16 megapixels, so they return 422 at full size and work with a small `w` (spec §5.7). `Fronalpstock_big.jpg` (45 MP) is a good large-source test. Use its `/thumb/…/1280px-…` URLs for ordinary photo tests.
 - **Default PNG compression was the bottleneck,** about 2 s for a full-size rounded photo. Check encoding time before blaming decode or resize.
+- **Smaller decodes aren't always faster.** zune-jpeg's half-scale path measured slower than a full decode for baseline JPEGs in every chroma subsampling, so §5.7 uses it only to fit the memory cap. Time each decode stage before assuming a reduction pays.
+- **Single timings on this machine vary by 30%.** Compare best-of-several runs, which the profile example already does.

@@ -59,7 +59,7 @@ Cloudflare Worker (Rust → WebAssembly)
         ├─ parse options and source URL, check the allowlist
         ├─ edge cache hit? → return it (no fetch, no decode)
         ├─ fetch the source (redirects re-checked, 20 MiB cap, 10 s deadline)
-        ├─ decode → orient → resize → round corners → flatten → encode
+        ├─ decode (smaller when it can) → orient → resize → round corners → flatten → encode
         └─ respond, and store in the edge cache in the background
 ```
 
@@ -69,6 +69,29 @@ Cloudflare Worker (Rust → WebAssembly)
 | `crates/worker` | Thin `workers-rs` glue that plugs Workers `fetch` and the Cache API into the core handler. |
 | `docs/specs/image-proxy.md` | The spec: goals, behavior, acceptance criteria, and resolved decisions. Code and tests cite it. |
 
+## Big Images
+
+A Worker has 128 MB of memory, and a decoded 16-megapixel image already takes 48 to 64 MB of it. So the proxy caps what it decodes at 16 megapixels, not what the source declares. When the output is much smaller than the source, two techniques decode it smaller, which is how a 45-megapixel photo can still become a README thumbnail.
+
+- **Shrink-on-load for JPEG.** A JPEG stores each 8×8 block of pixels as frequencies. The decoder can rebuild each block at 4×4, 2×2, or 1×1 instead, from the same data, so a 1/4- or 1/8-scale image comes straight out of the file and the full-size one never exists. The proxy uses the smallest scale that still leaves twice the output's size, then the requested `filter` does the final resample. Half scale is used only when a full decode wouldn't fit, because measured, the decoder's half-scale path is slower than a full decode.
+- **Streaming for PNG.** A PNG is compressed rows. The proxy inflates one row at a time and adds it into running sums, one per column, then averages each k×k block into one pixel, with alpha premultiplied so transparent edges don't darken. Only one row of sums and the small result are ever in memory. Interlaced PNGs store pixels out of order, so they decode at full size.
+
+Each one reads the source's header first, so the output's size and crop are computed from the full image and come out the same either way. `filter=nearest` always decodes at full size, so its output pixels stay exact copies of source pixels. Progressive JPEGs still shrink, but their decoder holds every coefficient at full size, so they count toward the 16-megapixel cap at full size. Baseline JPEG and non-interlaced PNG sources may declare up to 100 megapixels, which also bounds how much inflating a small, highly compressed file can demand.
+
+Both are mostly about memory, and speed follows the pixel count. Measured natively, best of 7 runs, with peak memory for the whole process:
+
+| Source | Request | Before | After |
+| --- | --- | --- | --- |
+| 3840×1725 JPEG | `w=200,r=16` | 31 ms, 27 MB | 18 ms, 8 MB |
+| 3840×1725 JPEG | `w=800,r=16` | 33 ms, 33 MB | 34 ms, 33 MB (full decode, by design) |
+| 3840×1725 progressive JPEG | `w=200,r=16` | 105 ms, 47 MB | 88 ms, 26 MB |
+| 3840×1725 PNG | `w=200,r=16` | 57 ms, 34 MB | 50 ms, 15 MB |
+| 3840×1725 PNG | `w=800,r=16` | 60 ms, 41 MB | 62 ms, 25 MB |
+| 7680×3450 JPEG, 26 MP | `w=800,r=16` | refused, too large | 82 ms, 28 MB |
+| 7680×3450 PNG, 26 MP | `w=800,r=16` | refused, too large | 248 ms, 40 MB |
+
+Inflating every row is most of a PNG's cost, so streaming saves memory more than time. WebAssembly in a Worker runs two to three times slower than these numbers, and an uncached request also waits for the fetch. A 45-megapixel Wikimedia original to `w=800` took about 1 second end to end in local workerd, most of it downloading the file.
+
 ## Safety
 
 The proxy is built to run on a personal domain without becoming an open relay:
@@ -76,7 +99,7 @@ The proxy is built to run on a personal domain without becoming an open relay:
 - **It fetches only allowlisted sources.** Each deployment sets `ALLOWED_SOURCES`, and there's no default. Entries can be scoped to a path, so `raw.githubusercontent.com/you/` allows only your own repositories. Redirects are re-checked against the list, and the proxy never fetches itself.
 - **It only returns images.** Sources are identified by their bytes, not their `Content-Type`. Anything that isn't PNG, JPEG, GIF, or WebP is rejected or redirected, and SVG is never served from the proxy's domain.
 - **It forwards nothing from the visitor.** Upstream requests carry only a fixed `User-Agent` and `Accept`, never cookies or credentials.
-- **It has hard limits.** Sources must be under 20 MiB and 16 megapixels, and outputs at most 4096 pixels per side, so no request can exhaust a Worker's 128 MB of memory.
+- **It has hard limits.** Sources must be under 20 MiB and at most 16384 pixels per side, a decode holds at most 16 megapixels, and outputs are at most 4096 pixels per side, so no request can exhaust a Worker's 128 MB of memory. Big Images below explains how larger sources still fit.
 
 ## Deploy Your Own
 
