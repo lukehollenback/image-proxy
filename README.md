@@ -119,6 +119,18 @@ raw.githubusercontent.com/you/,github.com/you/,github.com/user-attachments/,priv
 
 Keep deployment values out of `wrangler.toml`: a test fails if it gains `vars` or `routes`.
 
+### Deploying From GitHub Actions
+
+The `deploy` workflow runs the tests and then deploys on every push to `main`, or when you run it by hand from the Actions tab. It does nothing until you opt in, so forks don't try to deploy. In your repository's settings, under Secrets and variables → Actions, add:
+
+| Name | Kind | Value |
+| --- | --- | --- |
+| `CLOUDFLARE_API_TOKEN` | Secret | An API token made from Cloudflare's "Edit Cloudflare Workers" template. |
+| `CLOUDFLARE_ACCOUNT_ID` | Variable | Your Cloudflare account ID. Setting it turns deploys on. |
+| `ALLOWED_SOURCES` | Variable, optional | Your allowlist. When set, every deploy applies it, so GitHub becomes the place you edit it. When unset, the value in the Cloudflare dashboard is kept. |
+
+You still attach the custom domain once in the dashboard.
+
 ## Development
 
 ```bash

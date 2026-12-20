@@ -67,6 +67,15 @@ Acceptance criteria:
 - **AC-C2** → When an `ALLOWED_SOURCES` entry is malformed, every request except `GET /` returns 500 with a body that quotes the bad entry. An entry is malformed when it is empty after trimming, contains a scheme, port, query, or fragment, has a wildcard anywhere but a leading `*.`, has a host with characters other than letters, digits, dots, and hyphens, or has a path prefix that does not end in `/`.
 - **AC-C3** → The committed `wrangler.toml` has `keep_vars = true` and `workers_dev = false`, and has no `vars`, `route`, or `routes` keys.
 
+### 2.4 Deployment
+
+A deployment can be made by hand with `wrangler deploy`, or by the repository's `deploy` GitHub Actions workflow. The workflow runs on every push to `main` and on demand. It runs the test workflow first and deploys only if the tests pass. It runs only in a repository that sets the `CLOUDFLARE_ACCOUNT_ID` Actions variable, so forks and copies skip it until their owner opts in. It authenticates with a `CLOUDFLARE_API_TOKEN` Actions secret.
+
+`ALLOWED_SOURCES` can live in either of two places, and a deployment picks one (D16):
+
+- **An Actions variable named `ALLOWED_SOURCES`.** Each deploy applies it, so the repository settings are the source of truth.
+- **The Cloudflare dashboard.** When the Actions variable is unset, deploys leave the dashboard value alone (`keep_vars = true`, §2.3).
+
 ## 3. Request URL
 
 ### 3.1 Shape
@@ -315,4 +324,5 @@ Errors are `text/plain; charset=utf-8` with a one-line body that says what went 
 - **D12. Configuration is per deployment, with no default allowlist (2026-12-20).** The repository is public so others can deploy their own instance. A committed allowlist would either point at one person's sources or, if empty-means-everything, make every fresh deployment an open proxy. Requiring `ALLOWED_SOURCES` fails fast instead. Dashboard variables with `keep_vars = true` keep deployment values out of the repository and survive Git-connected deploys.
 - **D14. Sources are capped at 16 megapixels (2026-12-20).** A Worker has 128 MB of memory for everything, including the source bytes, the decoded pixels, and resize buffers. Decoding to 8-bit RGB and resizing before adding an alpha channel keeps a 16-megapixel source well inside that. Most phone photos are 12 megapixels.
 - **D15. PNG output uses fast compression (2026-12-20).** Measured on a 3840×1725 photo: `w=800,r=16` takes 50 ms natively instead of 152 ms with default compression, for 4.5% more bytes. Full-size `r=16` takes about 0.1 s instead of 2.1 s, for 22% more bytes. Outputs are cached, but a slow first request costs latency and CPU on every cache miss at every edge.
+- **D16. Deploys from GitHub Actions are opt-in per repository (2026-12-20).** The deploy job is gated on an Actions variable rather than a secret, because GitHub can't evaluate secrets in a job's `if`. The account ID isn't sensitive, so it doubles as the opt-in switch. `ALLOWED_SOURCES` may come from GitHub or the dashboard, so deployers who prefer configuration in the repository's settings and those who prefer the dashboard are both served, and neither puts values in the repository's files.
 - **D13. Licensed MIT OR Apache-2.0 (2026-12-20).** It's the Rust ecosystem's convention. MIT keeps reuse simple, and Apache-2.0 adds an explicit patent grant for those who want it.
