@@ -83,7 +83,7 @@ except wasmtime.ExitTrap:
 print(f"wasm memory {instance.exports(store)['memory'].data_len(store) / 1048576:.0f} MB")
 ```
 
-Native peak RSS from the profiler tracks the wasm number within about 20%, which is good enough for a quick look.
+Native peak RSS from the profiler is usually close to the wasm number but read 22% low for a full-size rounded 16-megapixel JPEG (147 MB against 188 MB), so trust the wasm number near the limit.
 
 ## Learned the Hard Way
 
