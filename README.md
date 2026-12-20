@@ -1,11 +1,15 @@
 <div align="center">
-  <img src="assets/icon.svg" alt="image-proxy logo" width="64" height="64">
-  <h1>image-proxy<br><sub>Image Transforms by URL on Cloudflare Workers</sub></h1>
+  <img src="assets/icon.svg" alt="Image Proxy logo" width="64" height="64">
+  <h1>Image Proxy<br><sub>Image Transforms by URL on Cloudflare Workers</sub></h1>
   <a href="https://github.com/lukehollenback/image-proxy/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/lukehollenback/image-proxy/tests.yml?label=tests" alt="Tests"></a>
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License: MIT OR Apache-2.0"></a>
 </div>
 
-image-proxy fetches an image from an allowed source and returns it with rounded corners, resizing, or a format change, all chosen in the URL, so READMEs, web pages, and emails can use transformed images with no build step. It's written in Rust, compiled to WebAssembly, and runs on Cloudflare Workers, with every result cached by browsers, CDNs, and image proxies like GitHub's camo. Anyone can deploy their own instance with their own allowlist. The behavior is specified in [`docs/specs/image-proxy.md`](docs/specs/image-proxy.md), and every acceptance criterion there has a test.
+Image Proxy fetches an image from an allowed source and returns it with rounded corners, resizing, or a format change, all chosen in the URL. READMEs, web pages, and emails can use transformed images with no build step, including on GitHub, where CSS `border-radius` isn't available.
+
+It's written in Rust, compiled to WebAssembly, and runs on Cloudflare Workers. Every result is cached by Cloudflare's edge, by browsers, and by image proxies like GitHub's camo, so each transform runs rarely.
+
+Anyone can deploy their own instance with their own allowlist of image sources. The behavior is specified in [`docs/specs/image-proxy.md`](docs/specs/image-proxy.md), and every acceptance criterion there has a test.
 
 ## Using It
 
