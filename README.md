@@ -2,7 +2,7 @@
   <img src="assets/icon.svg" alt="Image Proxy logo" width="64" height="64">
   <h1>Image Proxy<br><sub>Image Transforms by URL on Cloudflare Workers</sub></h1>
   <a href="https://github.com/lukehollenback/image-proxy/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/lukehollenback/image-proxy/tests.yml?label=tests" alt="Tests"></a>
-  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License: MIT OR Apache-2.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/lukehollenback/image-proxy" alt="License"></a>
 </div>
 
 Image Proxy fetches an image from an allowed source and returns it with rounded corners, resizing, or a format change, all chosen in the URL. READMEs, web pages, and emails can use transformed images with no build step, including on GitHub, where CSS `border-radius` isn't available.
