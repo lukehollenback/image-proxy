@@ -390,6 +390,7 @@ dependencies = [
  "toml",
  "url",
  "xxhash-rust",
+ "zune-jpeg",
 ]
 
 [[package]]

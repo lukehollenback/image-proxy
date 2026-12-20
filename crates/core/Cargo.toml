@@ -10,10 +10,11 @@ rust-version.workspace = true
 fast_image_resize = "6"
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 percent-encoding = "2.3.2"
+png = "0.18.1"
 url = "2.5.9"
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+zune-jpeg = "0.5.17"
 
 [dev-dependencies]
-png = "0.18.1"
 pollster = "1.0.3"
 toml = "1.2.3"

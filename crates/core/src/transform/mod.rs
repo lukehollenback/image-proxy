@@ -1,29 +1,21 @@
 //! The transform pipeline: decode → orient → resize → round → flatten → encode (spec §5).
 
 mod corners;
+mod decode;
 mod geometry;
-
-use std::io::Cursor;
 
 use fast_image_resize as fr;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
 use image::codecs::webp::WebPEncoder;
-use image::metadata::Orientation;
-use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageReader, Limits, RgbImage, RgbaImage};
+use image::{DynamicImage, ExtendedColorType, ImageEncoder, RgbImage, RgbaImage};
 
 use crate::error::ProxyError;
 use crate::options::{Filter, Format, Options, Rgb};
 use crate::sniff::SourceFormat;
 
+pub use decode::{DECODE_LIMITS, DecodeLimits};
 pub use geometry::{Geometry, geometry};
-
-/// The most pixels a source may declare (AC-S17, D14).
-pub const MAX_SOURCE_PIXELS: u64 = 16_000_000;
-/// The widest or tallest a source may be (AC-S17).
-pub const MAX_SOURCE_SIDE: u32 = 16_384;
-/// The decoder's allocation ceiling: one 16-bit RGBA buffer of the largest allowed source.
-const MAX_DECODE_ALLOC: u64 = MAX_SOURCE_PIXELS * 8;
 
 /// An encoded output image.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,41 +55,6 @@ impl Pixels {
             other => other,
         }
     }
-}
-
-fn corrupt(error: image::ImageError) -> ProxyError {
-    match error {
-        image::ImageError::Limits(_) => too_large(),
-        other => ProxyError::Unprocessable(format!("the source image could not be decoded: {other}")),
-    }
-}
-
-fn too_large() -> ProxyError {
-    ProxyError::Unprocessable(format!(
-        "the source image is too large; the limit is {} megapixels and {MAX_SOURCE_SIDE} pixels per side",
-        MAX_SOURCE_PIXELS / 1_000_000
-    ))
-}
-
-/// Decodes the source and applies its EXIF orientation (AC-S17, AC-S18, AC-T1).
-fn decode(bytes: &[u8], format: SourceFormat) -> Result<DynamicImage, ProxyError> {
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), format.image_format());
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_SOURCE_SIDE);
-    limits.max_image_height = Some(MAX_SOURCE_SIDE);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC);
-    reader.limits(limits);
-    let mut decoder = reader.into_decoder().map_err(corrupt)?;
-
-    // AC-S17: the header is checked before the pixel buffer exists.
-    let (width, height) = decoder.dimensions();
-    if width > MAX_SOURCE_SIDE || height > MAX_SOURCE_SIDE || u64::from(width) * u64::from(height) > MAX_SOURCE_PIXELS {
-        return Err(too_large());
-    }
-    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    let mut image = DynamicImage::from_decoder(decoder).map_err(corrupt)?;
-    image.apply_orientation(orientation);
-    Ok(image)
 }
 
 fn resize_algorithm(filter: Filter) -> fr::ResizeAlg {
@@ -201,7 +158,16 @@ fn encode_webp(pixels: &Pixels) -> Result<Vec<u8>, ProxyError> {
 /// Transforms a supported, still source image as the options ask (spec §5.1). Output carries no
 /// metadata, because the encoders write none (AC-T2).
 pub fn transform(bytes: &[u8], format: SourceFormat, options: &Options) -> Result<Encoded, ProxyError> {
-    let image = decode(bytes, format)?;
+    transform_within(bytes, format, options, &DECODE_LIMITS)
+}
+
+fn transform_within(
+    bytes: &[u8],
+    format: SourceFormat,
+    options: &Options,
+    limits: &DecodeLimits,
+) -> Result<Encoded, ProxyError> {
+    let decode::Decoded { image, target } = decode::decode(bytes, format, options, limits)?;
     let mut pixels = if image.color().has_alpha() {
         Pixels::Rgba(image.into_rgba8())
     } else {
@@ -209,7 +175,6 @@ pub fn transform(bytes: &[u8], format: SourceFormat, options: &Options) -> Resul
     };
 
     let (source_width, source_height) = pixels.dimensions();
-    let target = geometry(source_width, source_height, options)?;
     if !target.is_identity(source_width, source_height) {
         pixels = resize(pixels, &target, options.filter)?;
     }
@@ -337,6 +302,23 @@ mod tests {
             out.pixels().any(|p| p.0[3] > 0 && p.0[3] < 255),
             "expected a partially transparent edge"
         );
+    }
+
+    // AC-T31: block averaging premultiplies alpha, so a tenfold PNG shrink leaves no dark halo.
+    #[test]
+    fn block_averaging_leaves_no_dark_halo_ac_t31() {
+        let mut source = fixtures::solid(200, 200, [0, 0, 0, 0]);
+        for x in 0..97 {
+            for y in 0..200 {
+                source.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+            }
+        }
+        let out = run_png(&source, "w=20").to_rgba8();
+        let partial: Vec<_> = out.pixels().filter(|p| p.0[3] > 0 && p.0[3] < 255).collect();
+        assert!(!partial.is_empty(), "expected a partially transparent edge");
+        for pixel in partial {
+            assert!(pixel.0[..3].iter().all(|&c| c >= 250), "dark halo pixel {:?}", pixel.0);
+        }
     }
 
     // AC-T9: every filter works, and nearest copies source pixels exactly.
@@ -483,18 +465,88 @@ mod tests {
         );
     }
 
-    // AC-S17: an oversized header is rejected before decoding.
+    fn assert_too_large(result: Result<Encoded, ProxyError>, case: &str) {
+        let error = result.unwrap_err();
+        assert_eq!(error.status(), 422, "{case}");
+        assert!(error.message().contains("too large"), "{case}: {}", error.message());
+    }
+
+    // AC-S17: an oversized side, too many decoded pixels, or too many declared pixels are rejected
+    // from the header, before any pixel buffer exists.
     #[test]
     fn oversized_sources_are_unprocessable_ac_s17() {
-        for (width, height) in [(4001, 4000), (16_385, 1)] {
+        for (width, height, options) in [(16_385, 1, "w=10"), (4001, 4000, "r=16"), (10_001, 10_000, "w=10")] {
             let png = fixtures::png_declaring(width, height);
-            let error = transform(&png, SourceFormat::Png, &Options::parse("w=10").unwrap()).unwrap_err();
-            assert_eq!(error.status(), 422, "{width}x{height}");
-            assert!(
-                error.message().contains("too large"),
-                "{width}x{height}: {}",
-                error.message()
+            assert_too_large(
+                transform(&png, SourceFormat::Png, &Options::parse(options).unwrap()),
+                &format!("{width}x{height} {options}"),
             );
+        }
+    }
+
+    // AC-S17: a baseline JPEG or non-interlaced PNG over the decoded limit works when it decodes
+    // smaller; a progressive JPEG, a WebP, or a full-size output does not.
+    #[test]
+    fn reducible_sources_may_exceed_the_decoded_limit_ac_s17() {
+        let limits = DecodeLimits {
+            side: 16_384,
+            decoded_pixels: 10_000,
+            reducible_pixels: 1_000_000,
+        };
+        let image = fixtures::photo(400, 300);
+        let small = Options::parse("w=20").unwrap();
+        let within = |bytes: &[u8], format, options: &Options| transform_within(bytes, format, options, &limits);
+
+        let png = fixtures::png(&image);
+        let out = within(&png, SourceFormat::Png, &small).unwrap();
+        assert_eq!(fixtures::decode(&out.bytes).dimensions(), (20, 15));
+        let jpeg = fixtures::jpeg(&image, 90);
+        let out = within(&jpeg, SourceFormat::Jpeg, &small).unwrap();
+        assert_eq!(fixtures::decode(&out.bytes).dimensions(), (20, 15));
+
+        assert_too_large(
+            within(&png, SourceFormat::Png, &Options::parse("r=16").unwrap()),
+            "full-size png",
+        );
+        assert_too_large(
+            within(&fixtures::jpeg_marked_progressive(&image), SourceFormat::Jpeg, &small),
+            "progressive jpeg",
+        );
+        assert_too_large(within(&fixtures::webp(&image), SourceFormat::Webp, &small), "webp");
+    }
+
+    fn mean_difference(a: &RgbaImage, b: &RgbaImage) -> f64 {
+        let total: u64 = a
+            .as_raw()
+            .iter()
+            .zip(b.as_raw())
+            .map(|(&x, &y)| u64::from(x.abs_diff(y)))
+            .sum();
+        total as f64 / a.as_raw().len() as f64
+    }
+
+    // AC-T29: decoding smaller keeps the output size and stays close to a full-size decode. WebP
+    // always decodes at full size (AC-T30), so a lossless WebP of the same pixels is the reference.
+    #[test]
+    fn reduced_decodes_match_full_decodes_ac_t29() {
+        let image = fixtures::photo(600, 400);
+        let jpeg = fixtures::jpeg(&image, 90);
+        let jpeg_pixels = fixtures::decode(&jpeg).to_rgba8();
+        let cases = [
+            (fixtures::png(&image), SourceFormat::Png, fixtures::webp(&image)),
+            (jpeg, SourceFormat::Jpeg, fixtures::webp(&jpeg_pixels)),
+        ];
+        for (bytes, format, reference) in cases {
+            for options in ["w=60", "w=60,h=60", "w=60,h=60,fit=cover"] {
+                let reduced = fixtures::decode(&run(&bytes, format, &format!("{options},f=png")).bytes).to_rgba8();
+                let full = fixtures::decode(&run(&reference, SourceFormat::Webp, options).bytes).to_rgba8();
+                assert_eq!(reduced.dimensions(), full.dimensions(), "{format:?} {options}");
+                let difference = mean_difference(&reduced, &full);
+                assert!(
+                    difference <= 3.0,
+                    "{format:?} {options}: mean difference {difference:.2}"
+                );
+            }
         }
     }
 

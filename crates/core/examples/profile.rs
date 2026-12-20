@@ -4,7 +4,9 @@
 //! Usage: `cargo run --release -p image-proxy-core --example profile -- <image-file> [options]`,
 //! where options is an options segment such as `w=800,r=16` (default).
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const RUNS: usize = 7;
 
 use image_proxy_core::options::Options;
 use image_proxy_core::sniff::{Sniffed, sniff};
@@ -20,13 +22,19 @@ fn main() {
     };
     let options = Options::parse(&options).expect("the options segment is valid");
 
-    let start = Instant::now();
-    let output = transform(&bytes, format, &options).expect("the transform succeeds");
+    // The best of several runs, because a shared machine's timings are noisy.
+    let mut best = Duration::MAX;
+    let mut output = None;
+    for _ in 0..RUNS {
+        let start = Instant::now();
+        output = Some(transform(&bytes, format, &options).expect("the transform succeeds"));
+        best = best.min(start.elapsed());
+    }
+    let output = output.expect("at least one run");
     println!(
-        "{} → {} bytes of {} in {:?}",
+        "{} → {} bytes of {} in {best:?} (best of {RUNS})",
         options.canonical(),
         output.bytes.len(),
         output.content_type,
-        start.elapsed()
     );
 }
