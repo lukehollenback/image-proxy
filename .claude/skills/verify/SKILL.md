@@ -1,0 +1,64 @@
+---
+name: verify
+description: How to build, test, and runtime-verify a change to image-proxy, including the local Workers smoke test and what was learned the hard way. Use before committing or reporting a change as done.
+---
+
+# Verify a Change
+
+The spec in `docs/specs/image-proxy.md` is the source of truth. A change is verified when every step below passes.
+
+## Static Checks and Tests
+
+Run from the repository root:
+
+```bash
+cargo fmt --check
+```
+
+```bash
+cargo clippy -p image-proxy-core --all-targets -- -D warnings
+```
+
+```bash
+cargo clippy -p image-proxy-worker --target wasm32-unknown-unknown -- -D warnings
+```
+
+```bash
+cargo test -p image-proxy-core
+```
+
+The worker crate is `cdylib`-only glue and has no native tests. Lint it for `wasm32-unknown-unknown`, because that is the only target it builds for.
+
+## Acceptance-Criterion Coverage
+
+Every criterion id in the spec is cited by at least one test. This lists any that aren't (empty output → full coverage):
+
+```bash
+comm -23 <(grep -oE "AC-[A-Z]+[0-9]+" docs/specs/image-proxy.md | sort -u) <(grep -rhoiE "ac[-_][a-z]+[0-9]+" crates | tr 'a-z_' 'A-Z-' | sort -u)
+```
+
+## Runtime Smoke Test in workerd
+
+1. Copy `.dev.vars.example` to `.dev.vars` and list hosts the test will fetch from, such as `raw.githubusercontent.com,avatars.githubusercontent.com,github.com`.
+2. Start the dev server. It runs the `[build]` command first, which takes about a minute.
+
+```bash
+npx -y wrangler@4 dev --port 8787 --ip 127.0.0.1
+```
+
+3. Check, against `http://127.0.0.1:8787`:
+   - `GET /` → 200 usage text.
+   - `/r=24,w=200,bg=e03030/https://github.com/<user>.png` → 200 PNG. This also exercises a redirect from `github.com` to `avatars.githubusercontent.com`. Open the PNG and look at the corners.
+   - The same URL again → `X-Cache: HIT` (Cache API round trip).
+   - A non-allowlisted host → 403. An unknown option → 400.
+
+## Performance
+
+`cargo run --release -p image-proxy-core --example profile -- <image> [options]` times the pipeline natively. WebAssembly in workerd runs about two to three times slower. Reference points (2026-12-20, fast PNG compression, spec D15): a 3840×1725 JPEG with `w=800,r=16` takes about 43 ms natively and 0.17 s end to end in local workerd including the fetch. The same image with `r=16` at full size takes about 0.12 s natively.
+
+## Learned the Hard Way
+
+- **`.dev.vars` is read only at startup.** Restart `wrangler dev` after editing it, or requests keep the old allowlist.
+- **Cargo's resolver honors `rust-version`.** With `resolver = "3"`, a low `rust-version` silently holds dependencies back. A `rust-version` of 1.85 kept `worker` at 0.8, which `worker-build` 0.9 refuses to build. Keep `rust-version` at the toolchain actually used.
+- **Wikimedia returns 429 to `curl`'s default User-Agent** but serves the Worker's fetch. Its original-size files are often over 16 megapixels and correctly return 422. Use its `/thumb/…/1280px-…` URLs for realistic photo tests.
+- **Default PNG compression was the bottleneck,** about 2 s for a full-size rounded photo. Check encoding time before blaming decode or resize.
