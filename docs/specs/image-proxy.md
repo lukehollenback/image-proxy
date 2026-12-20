@@ -6,11 +6,11 @@ Status → draft, not yet implemented. This spec is the single source of truth f
 
 ### 1.1 Goals
 
-- **Transform images by URL.** A page, README, or email references `https://{deployment}/{options}/{source-url}` (for example `https://image-proxy.lukehollenback.me/r=16/https://…`) and gets back the source image with rounded corners, resizing, and format or quality changes applied, with no build step. The primary use case is rounded corners on images in GitHub READMEs, where GitHub strips `style` attributes and CSS `border-radius` is unavailable.
+- **Transform images by URL.** A page, README, or email references `https://{deployment}/{options}/{source-url}` (for example `https://image-proxy.example.com/r=16/https://…`) and gets back the source image with rounded corners, resizing, and format or quality changes applied, with no build step. The primary use case is rounded corners on images in GitHub READMEs, where GitHub strips `style` attributes and CSS `border-radius` is unavailable.
 - **Cache well everywhere.** Every successful response is cacheable by browsers, GitHub's image proxy (camo), email image proxies, and Cloudflare's edge, so a given transform runs rarely.
 - **Be fast and cheap.** Rust compiled to WebAssembly on Cloudflare Workers. A cache hit fetches nothing upstream and decodes nothing. Target (measured by the verify skill, not an acceptance criterion) → a 1600×900 PNG with `w=800,r=16` transforms in under 50 ms of Worker CPU.
 - **Be safe on a personal domain.** It fetches only from allowlisted sources and only ever returns images or short plain-text errors.
-- **Be deployable by anyone.** The repository is public and holds no deployment-specific values. Each deployment supplies its own allowlist and domain (§2.3). `https://image-proxy.lukehollenback.me` is the reference deployment and appears in this spec only as an example.
+- **Be deployable by anyone.** The repository is public and holds no deployment-specific values. Each deployment supplies its own allowlist and domain (§2.3). Examples in this spec use `example.com` hosts and an `example-user` GitHub account.
 
 ### 1.2 Non-Goals
 
@@ -30,7 +30,7 @@ Status → draft, not yet implemented. This spec is the single source of truth f
 
 ### 2.1 Hosting
 
-The service is one Cloudflare Worker on the Workers Paid plan. Each deployment binds it to a custom domain of its own choosing in the Cloudflare dashboard. The reference deployment uses `image-proxy.lukehollenback.me`. It caches results in the Workers Cache API (`caches.default`) of the data center that serves the request.
+The service is one Cloudflare Worker on the Workers Paid plan. Each deployment binds it to a custom domain of its own choosing in the Cloudflare dashboard. It caches results in the Workers Cache API (`caches.default`) of the data center that serves the request.
 
 ### 2.2 Crates
 
@@ -49,16 +49,16 @@ Each deployment sets one required variable:
 
 A deployment sets it as a variable in the Cloudflare dashboard, or with `wrangler deploy --var`. Local development reads it from a git-ignored `.dev.vars` file. The repository ships `.dev.vars.example` as a starting point.
 
-The reference deployment's value, as an example:
+An example value for a deployment that serves one GitHub user's README images:
 
 ```
-raw.githubusercontent.com/lukehollenback/,
-github.com/lukehollenback/,
+raw.githubusercontent.com/example-user/,
+github.com/example-user/,
 github.com/user-attachments/,
 private-user-images.githubusercontent.com,
 avatars.githubusercontent.com,
-lukehollenback.me,
-*.lukehollenback.me
+example.com,
+*.example.com
 ```
 
 Acceptance criteria:
@@ -129,14 +129,14 @@ Each `ALLOWED_SOURCES` entry is one of:
 
 - `host` → matches exactly that host, any path.
 - `*.domain` → matches any subdomain of `domain`, but not `domain` itself.
-- `host/path-prefix/` → matches that host when the URL path starts with the prefix. The prefix ends with `/`, so `/lukehollenback/` does not match `/lukehollenbacker/`.
+- `host/path-prefix/` → matches that host when the URL path starts with the prefix. The prefix ends with `/`, so `/example-user/` does not match `/example-users/`.
 
 Hosts match case-insensitively. Paths match case-sensitively after dot-segment resolution.
 
 - **AC-S1** → A source whose host and path match no entry returns 403 with a body that names the host.
-- **AC-S2** → With the entry `raw.githubusercontent.com/lukehollenback/`, the source `https://raw.githubusercontent.com/lukehollenback/x/main/a.png` is allowed, and `https://raw.githubusercontent.com/someoneelse/x/main/a.png` returns 403.
-- **AC-S3** → With the same entry, `https://raw.githubusercontent.com/lukehollenback/../evil/a.png` resolves to `/evil/a.png` and returns 403.
-- **AC-S4** → With the entry `*.lukehollenback.me`, `https://cdn.lukehollenback.me/a.png` is allowed and `https://lukehollenback.me/a.png` is not, unless `lukehollenback.me` is its own entry.
+- **AC-S2** → With the entry `raw.githubusercontent.com/example-user/`, the source `https://raw.githubusercontent.com/example-user/x/main/a.png` is allowed, and `https://raw.githubusercontent.com/someoneelse/x/main/a.png` returns 403.
+- **AC-S3** → With the same entry, `https://raw.githubusercontent.com/example-user/../evil/a.png` resolves to `/evil/a.png` and returns 403.
+- **AC-S4** → With the entry `*.example.com`, `https://cdn.example.com/a.png` is allowed and `https://example.com/a.png` is not, unless `example.com` is its own entry.
 - **AC-S5** → A source whose host equals the proxy's own request host returns 403, even when an allowlist entry matches it, so the proxy never fetches itself.
 - **AC-S6** → A source whose host is an IP literal returns 403.
 

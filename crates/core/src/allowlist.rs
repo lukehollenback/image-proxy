@@ -240,8 +240,8 @@ mod tests {
     // AC-S2: a path-prefix entry scopes the host to one owner.
     #[test]
     fn path_prefix_scopes_host_ac_s2() {
-        let list = allow("raw.githubusercontent.com/lukehollenback/");
-        assert!(check(&list, "https://raw.githubusercontent.com/lukehollenback/x/main/a.png").is_ok());
+        let list = allow("raw.githubusercontent.com/example-user/");
+        assert!(check(&list, "https://raw.githubusercontent.com/example-user/x/main/a.png").is_ok());
         assert_eq!(
             check(&list, "https://raw.githubusercontent.com/someoneelse/x/main/a.png")
                 .unwrap_err()
@@ -249,7 +249,7 @@ mod tests {
             403
         );
         assert_eq!(
-            check(&list, "https://raw.githubusercontent.com/lukehollenbacker/x/a.png")
+            check(&list, "https://raw.githubusercontent.com/example-users/x/a.png")
                 .unwrap_err()
                 .status(),
             403
@@ -259,32 +259,24 @@ mod tests {
     // AC-S3: dot segments are resolved before the prefix is matched.
     #[test]
     fn dot_segments_cannot_escape_a_prefix_ac_s3() {
-        let list = allow("raw.githubusercontent.com/lukehollenback/");
-        let url = Url::parse("https://raw.githubusercontent.com/lukehollenback/../evil/a.png").unwrap();
+        let list = allow("raw.githubusercontent.com/example-user/");
+        let url = Url::parse("https://raw.githubusercontent.com/example-user/../evil/a.png").unwrap();
         assert_eq!(url.path(), "/evil/a.png");
         assert_eq!(list.check(&url, OWN_HOST).unwrap_err().status(), 403);
-        let encoded = Url::parse("https://raw.githubusercontent.com/lukehollenback/%2e%2e/evil/a.png").unwrap();
+        let encoded = Url::parse("https://raw.githubusercontent.com/example-user/%2e%2e/evil/a.png").unwrap();
         assert_eq!(list.check(&encoded, OWN_HOST).unwrap_err().status(), 403);
     }
 
     // AC-S4: `*.domain` matches subdomains only.
     #[test]
     fn wildcard_matches_subdomains_only_ac_s4() {
-        let list = allow("*.lukehollenback.me");
-        assert!(check(&list, "https://cdn.lukehollenback.me/a.png").is_ok());
-        assert!(check(&list, "https://a.b.lukehollenback.me/a.png").is_ok());
-        assert_eq!(
-            check(&list, "https://lukehollenback.me/a.png").unwrap_err().status(),
-            403
-        );
-        assert_eq!(
-            check(&list, "https://evillukehollenback.me/a.png")
-                .unwrap_err()
-                .status(),
-            403
-        );
-        let with_apex = allow("*.lukehollenback.me,lukehollenback.me");
-        assert!(check(&with_apex, "https://lukehollenback.me/a.png").is_ok());
+        let list = allow("*.example.com");
+        assert!(check(&list, "https://cdn.example.com/a.png").is_ok());
+        assert!(check(&list, "https://a.b.example.com/a.png").is_ok());
+        assert_eq!(check(&list, "https://example.com/a.png").unwrap_err().status(), 403);
+        assert_eq!(check(&list, "https://evilexample.com/a.png").unwrap_err().status(), 403);
+        let with_apex = allow("*.example.com,example.com");
+        assert!(check(&with_apex, "https://example.com/a.png").is_ok());
     }
 
     // AC-S5: the proxy never fetches itself, even when allowlisted.
