@@ -83,9 +83,15 @@ except wasmtime.ExitTrap:
 print(f"wasm memory {instance.exports(store)['memory'].data_len(store) / 1048576:.0f} MB")
 ```
 
-Native peak RSS from the profiler is usually close to the wasm number but read 22% low for a full-size rounded 16-megapixel JPEG (147 MB against 188 MB), so trust the wasm number near the limit.
+The profiler prints the transform's peak heap, counted by `crates/core/tests/support/peak_alloc.rs`, beside the memory estimate's figure for the same encoded size (spec §4.4). The counted peak is the same natively and in wasm; the wasm heap's high-water mark runs 2–18% above it from fragmentation, plus the profiler's own copy of the source file. A request over the 88 MiB budget fails with its 422; pass a third argument, a budget in MiB such as `1000`, to run it anyway and see how far over it is.
+
+When a change touches decoding, resizing, or encoding, run the profiler natively on a few large sources and check the estimate stays above the measured peak. `crates/core/tests/memory_budget.rs` (AC-S20) checks the same across a matrix of small sources, so a stage the estimate misses shows up there first. Native peak RSS is not a substitute: it read 22% low for a full-size rounded 16-megapixel JPEG.
 
 ## Learned the Hard Way
+
+- **Unoptimized tests take minutes.** The memory and transform tests run codecs and pixel loops on real images, so the workspace's dev profile builds at `opt-level = 1` and dependencies at 3. Without that, `memory_budget.rs` alone took 145 s; with it, about 7.
+- **fast_image_resize's filter weights are real memory.** It keeps each output pixel's weights per axis as `f64` plus normalized copies, up to a megabyte for a large downscale. The estimate's resize stage missed them by 0.3–0.7 MiB until it counted them.
+- **The png crate's `into_stream_writer` needs a `'static` writer.** To stream into a borrowed writer, use `stream_writer_with_size` on the `Writer`, then call the `Writer`'s own `finish`.
 
 - **`.dev.vars` is read only at startup.** Restart `wrangler dev` after editing it, or requests keep the old allowlist.
 - **Cargo's resolver honors `rust-version`.** With `resolver = "3"`, a low `rust-version` silently holds dependencies back. A `rust-version` of 1.85 kept `worker` at 0.8, which `worker-build` 0.9 refuses to build. Keep `rust-version` at the toolchain actually used.

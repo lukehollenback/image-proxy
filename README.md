@@ -92,6 +92,29 @@ Both are mostly about memory, and speed follows the pixel count. Measured native
 
 Inflating every row is most of a PNG's cost, so streaming saves memory more than time. WebAssembly in a Worker runs two to three times slower than these numbers, and an uncached request also waits for the fetch. A 45-megapixel Wikimedia original to `w=800` took about 1 second end to end in local workerd, most of it downloading the file.
 
+### A Memory Budget per Request
+
+Capping decoded pixels wasn't enough. Measured in WebAssembly, a rounded 16-megapixel photo at full size peaked at 192 MB, because the pipeline held several full-size copies at once: the decoded RGB image and an RGBA copy for the corners, a premultiplied copy for resizing, a growing buffer for the encoded PNG, and the response body twice, once to send and once to cache. A Worker that goes over 128 MB is killed along with whatever else it was serving.
+
+Now each request holds one copy of the image at a time, and the proxy checks a budget before decoding anything:
+
+- **One copy at a time.** The source bytes are freed once decoded. Alpha is premultiplied in place, corners are cut and backgrounds flattened in place, and an opaque image's rounded PNG gets its alpha channel row by row as it's written. The encoder writes into fixed-size chunks rather than a doubling buffer, and the response body exists once, teed to the cache.
+- **A budget, checked up front.** From the header alone, the proxy estimates the request's peak: the largest of fetching, decoding, resizing, and encoding, plus the host's copies of the body. Over 88 MiB, it returns 422 before allocating a pixel. The encoder may only use what the budget leaves, and stops with a 422 if the output outgrows it. The estimate's per-stage byte counts are calibrated against measured peaks, and a test checks it stays above the real peak across every source format, size, and output format.
+
+Measured in WebAssembly under wasmtime, the heap's high-water mark (which also includes the profiler's own copy of the source file):
+
+| Source | Request | Before | After |
+| --- | --- | --- | --- |
+| 3840×1725 JPEG | `r=16` (full size) | 88 MB | 35 MB |
+| 4900×3240 JPEG | `w=800,r=16` | 67 MB | 63 MB |
+| 4900×3240 JPEG | `w=2000,r=16` | not measured | 81 MB |
+| 4900×3240 JPEG | `w=4096,r=16` | 129 MB | 422, needs about 117 MiB |
+| 4900×3240 JPEG | `r=16` (full size) | 192 MB | 422, the PNG would be over the 13 MiB left |
+| 4900×3240 progressive JPEG | `w=800,r=16` | 136 MB | 422, needs about 133 MiB |
+| 4900×3240 transparent PNG | `w=4096,r=16` | 256 MB | 422, needs about 155 MiB |
+
+Every request over 128 MB before is now a clear 422 instead of a crashed Worker, and asking for a smaller `w` makes it work. A README image rarely needs more than 2000 pixels across.
+
 ## Safety
 
 The proxy is built to run on a personal domain without becoming an open relay:
@@ -99,7 +122,7 @@ The proxy is built to run on a personal domain without becoming an open relay:
 - **It fetches only allowlisted sources.** Each deployment sets `ALLOWED_SOURCES`, and there's no default. Entries can be scoped to a path, so `raw.githubusercontent.com/you/` allows only your own repositories. Redirects are re-checked against the list, and the proxy never fetches itself.
 - **It only returns images.** Sources are identified by their bytes, not their `Content-Type`. Anything that isn't PNG, JPEG, GIF, or WebP is rejected or redirected, and SVG is never served from the proxy's domain.
 - **It forwards nothing from the visitor.** Upstream requests carry only a fixed `User-Agent` and `Accept`, never cookies or credentials.
-- **It has hard limits.** Sources must be under 20 MiB and at most 16384 pixels per side, a decode holds at most 16 megapixels, and outputs are at most 4096 pixels per side, so no request can exhaust a Worker's 128 MB of memory. Big Images below explains how larger sources still fit.
+- **It has hard limits.** Sources must be under 20 MiB and at most 16384 pixels per side, a decode holds at most 16 megapixels, and outputs are at most 4096 pixels per side. Each request must also fit an 88 MiB memory budget, estimated before decoding, so no request can exhaust a Worker's 128 MB. Big Images above explains how larger sources still fit.
 
 ## Deploy Your Own
 
