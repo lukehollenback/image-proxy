@@ -6,15 +6,16 @@ Status → draft, not yet implemented. This spec is the single source of truth f
 
 ### 1.1 Goals
 
-- **Transform images by URL.** A page, README, or email references `https://image-proxy.lukehollenback.me/{options}/{source-url}` and gets back the source image with rounded corners, resizing, and format or quality changes applied, with no build step. The primary use case is rounded corners on images in GitHub READMEs, where GitHub strips `style` attributes and CSS `border-radius` is unavailable.
+- **Transform images by URL.** A page, README, or email references `https://{deployment}/{options}/{source-url}` (for example `https://image-proxy.lukehollenback.me/r=16/https://…`) and gets back the source image with rounded corners, resizing, and format or quality changes applied, with no build step. The primary use case is rounded corners on images in GitHub READMEs, where GitHub strips `style` attributes and CSS `border-radius` is unavailable.
 - **Cache well everywhere.** Every successful response is cacheable by browsers, GitHub's image proxy (camo), email image proxies, and Cloudflare's edge, so a given transform runs rarely.
 - **Be fast and cheap.** Rust compiled to WebAssembly on Cloudflare Workers. A cache hit fetches nothing upstream and decodes nothing. Target (measured by the verify skill, not an acceptance criterion) → a 1600×900 PNG with `w=800,r=16` transforms in under 50 ms of Worker CPU.
 - **Be safe on a personal domain.** It fetches only from allowlisted sources and only ever returns images or short plain-text errors.
+- **Be deployable by anyone.** The repository is public and holds no deployment-specific values. Each deployment supplies its own allowlist and domain (§2.3). `https://image-proxy.lukehollenback.me` is the reference deployment and appears in this spec only as an example.
 
 ### 1.2 Non-Goals
 
 - **Running on the Workers Free plan.** Its 10 ms CPU limit per request is too small for decoding and re-encoding images (see Appendix A, D1).
-- **Proxying arbitrary hosts.** An open proxy lets anyone serve abusive images from `lukehollenback.me` and damages the domain's reputation with spam filters and safe-browsing lists (D4).
+- **Proxying arbitrary hosts.** An open proxy lets anyone serve abusive images from the deployment's domain and damages that domain's reputation with spam filters and safe-browsing lists (D4).
 - **Signed URLs.** Deferred → the allowlist covers hand-written markdown. Add them when a non-allowlisted source is needed (D4).
 - **Forwarding client request headers upstream.** Forwarding cookies or credentials to third-party origins leaks them, and GitHub's and email providers' image proxies strip them anyway (D5).
 - **Choosing the format from the `Accept` header.** Image proxies in front of this service make `Accept` unreliable, and `Vary: Accept` fragments caches. Format is an explicit option instead (D6).
@@ -29,7 +30,7 @@ Status → draft, not yet implemented. This spec is the single source of truth f
 
 ### 2.1 Hosting
 
-The service is one Cloudflare Worker on the Workers Paid plan, bound to the custom domain `image-proxy.lukehollenback.me`. It caches results in the Workers Cache API (`caches.default`) of the data center that serves the request.
+The service is one Cloudflare Worker on the Workers Paid plan. Each deployment binds it to a custom domain of its own choosing in the Cloudflare dashboard. The reference deployment uses `image-proxy.lukehollenback.me`. It caches results in the Workers Cache API (`caches.default`) of the data center that serves the request.
 
 ### 2.2 Crates
 
@@ -40,9 +41,15 @@ A Cargo workspace with two crates:
 
 ### 2.3 Configuration
 
-Configuration comes from Worker variables in `wrangler.toml`.
+The committed `wrangler.toml` holds only what every deployment shares: the Worker's entry point, build command, and compatibility date. It sets `keep_vars = true` so variables set in the dashboard survive deploys, and `workers_dev = false` with no `routes` so each deployment attaches its own custom domain in the dashboard. It carries no `vars` and no `routes`.
 
-`ALLOWED_SOURCES` is a comma-separated list of allowlist entries (§4.1). The initial value:
+Each deployment sets one required variable:
+
+- `ALLOWED_SOURCES` → a comma-separated list of allowlist entries (§4.1). There is no default, because any default would either be someone else's sources or an open proxy (D12).
+
+A deployment sets it as a variable in the Cloudflare dashboard, or with `wrangler deploy --var`. Local development reads it from a git-ignored `.dev.vars` file. The repository ships `.dev.vars.example` as a starting point.
+
+The reference deployment's value, as an example:
 
 ```
 raw.githubusercontent.com/lukehollenback/,
@@ -58,6 +65,7 @@ Acceptance criteria:
 
 - **AC-C1** → When `ALLOWED_SOURCES` is missing or empty, every request except `GET /` returns 500 with a body that names `ALLOWED_SOURCES`.
 - **AC-C2** → When an `ALLOWED_SOURCES` entry is malformed (empty after trimming, contains a scheme, port, query, or a wildcard anywhere but a leading `*.`), every request except `GET /` returns 500 with a body that quotes the bad entry.
+- **AC-C3** → The committed `wrangler.toml` has `keep_vars = true` and `workers_dev = false`, and has no `vars`, `route`, or `routes` keys.
 
 ## 3. Request URL
 
@@ -136,7 +144,7 @@ Hosts match case-insensitively. Paths match case-sensitively after dot-segment r
 
 The proxy fetches the source with `GET`, following redirects manually.
 
-- **AC-S7** → The upstream request carries only `User-Agent: image-proxy (+https://image-proxy.lukehollenback.me)` and `Accept: image/png,image/jpeg,image/gif,image/webp,image/*;q=0.8`. No header from the client request is forwarded (D5).
+- **AC-S7** → The upstream request carries only `User-Agent: image-proxy (+{origin})`, where `{origin}` is the proxy request's origin, and `Accept: image/png,image/jpeg,image/gif,image/webp,image/*;q=0.8`. No header from the client request is forwarded (D5).
 - **AC-S8** → On a 301, 302, 303, 307, or 308 response with a `Location` header, the proxy resolves `Location` against the current URL, applies every check in §3.2 and §4.1 to it, and fetches it. A redirect target that fails a check returns the same status that check gives for a direct request.
 - **AC-S9** → A fourth redirect in one request returns 502.
 - **AC-S10** → An upstream 404 or 410 returns the same status to the client.
@@ -303,3 +311,5 @@ Errors are `text/plain; charset=utf-8` with a one-line body that says what went 
 - **D9. `f=auto` keeps PNG for non-JPEG sources.** Turning PNG screenshots into JPEG would blur text.
 - **D10. TTL caching with the `v` option, no origin revalidation.** It's simpler and cheaper. A changed source shows up within a day, or immediately with a new `v`. GitHub's camo has its own cache, which `v` also busts because it changes the URL.
 - **D11. Never serve SVG from the proxy's origin.** SVG can carry script. Even with a sandbox CSP, the safest SVG is one the proxy never serves.
+- **D12. Configuration is per deployment, with no default allowlist (2026-12-20).** The repository is public so others can deploy their own instance. A committed allowlist would either point at one person's sources or, if empty-means-everything, make every fresh deployment an open proxy. Requiring `ALLOWED_SOURCES` fails fast instead. Dashboard variables with `keep_vars = true` keep deployment values out of the repository and survive Git-connected deploys.
+- **D13. Licensed MIT OR Apache-2.0 (2026-12-20).** It's the Rust ecosystem's convention. MIT keeps reuse simple, and Apache-2.0 adds an explicit patent grant for those who want it.
