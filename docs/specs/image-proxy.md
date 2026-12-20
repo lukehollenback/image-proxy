@@ -159,7 +159,7 @@ The proxy identifies the source format by its leading bytes, never by the upstre
 - **AC-S14** → PNG, JPEG, GIF, and WebP sources are supported.
 - **AC-S15** → AVIF, HEIC, BMP, TIFF, and ICO sources (recognized by their leading bytes) and SVG sources (recognized by an upstream `Content-Type` of `image/svg+xml` or a body starting with `<svg` or `<?xml`) are recognized but unsupported, and redirect per §7.
 - **AC-S16** → A source that is not a recognized image returns 422 with a body saying the source is not a supported image.
-- **AC-S17** → A supported source whose header declares more than 50 megapixels, or a width or height above 16384, returns 422 without allocating its pixel buffer.
+- **AC-S17** → A supported source whose header declares more than 16 megapixels, or a width or height above 16384, returns 422 without allocating its pixel buffer. Workers have 128 MB of memory, and a 16-megapixel image is 64 MB once decoded (D14).
 - **AC-S18** → A supported source that fails to decode returns 422.
 
 ## 5. Transforms
@@ -191,6 +191,7 @@ The resample uses the `filter` algorithm, with alpha premultiplied during resamp
 - **AC-T6** → `w=400,h=400,fit=cover` on a 1600×900 source yields 400×400 cropped from the horizontal center.
 - **AC-T7** → `w=400,h=400,fit=fill` on a 1600×900 source yields 400×400.
 - **AC-T8** → Downscaling an image whose left half is opaque white and whose right half is fully transparent black yields no partially transparent pixel with any RGB channel below 250, so there are no dark halos.
+- **AC-T26** → With only `w` or only `h`, a side derived from the source's aspect ratio that comes out above 4096 pixels returns 422, so a tall, narrow source can't produce an enormous output.
 - **AC-T9** → Each `filter` value produces output (no filter is rejected after parsing), and with `nearest` every output pixel equals some source pixel exactly.
 
 ### 5.3 Rounded Corners
@@ -312,4 +313,5 @@ Errors are `text/plain; charset=utf-8` with a one-line body that says what went 
 - **D10. TTL caching with the `v` option, no origin revalidation.** It's simpler and cheaper. A changed source shows up within a day, or immediately with a new `v`. GitHub's camo has its own cache, which `v` also busts because it changes the URL.
 - **D11. Never serve SVG from the proxy's origin.** SVG can carry script. Even with a sandbox CSP, the safest SVG is one the proxy never serves.
 - **D12. Configuration is per deployment, with no default allowlist (2026-12-20).** The repository is public so others can deploy their own instance. A committed allowlist would either point at one person's sources or, if empty-means-everything, make every fresh deployment an open proxy. Requiring `ALLOWED_SOURCES` fails fast instead. Dashboard variables with `keep_vars = true` keep deployment values out of the repository and survive Git-connected deploys.
+- **D14. Sources are capped at 16 megapixels (2026-12-20).** A Worker has 128 MB of memory for everything, including the source bytes, the decoded pixels, and resize buffers. Decoding to 8-bit RGB and resizing before adding an alpha channel keeps a 16-megapixel source well inside that. Most phone photos are 12 megapixels.
 - **D13. Licensed MIT OR Apache-2.0 (2026-12-20).** It's the Rust ecosystem's convention. MIT keeps reuse simple, and Apache-2.0 adds an explicit patent grant for those who want it.
