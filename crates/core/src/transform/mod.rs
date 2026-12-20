@@ -165,7 +165,7 @@ fn encode_error(error: image::ImageError) -> ProxyError {
 
 fn encode_png(pixels: &Pixels) -> Result<Vec<u8>, ProxyError> {
     let mut out = Vec::new();
-    let encoder = PngEncoder::new_with_quality(&mut out, CompressionType::Default, PngFilter::Adaptive);
+    let encoder = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilter::Adaptive);
     match pixels {
         Pixels::Rgb(i) => encoder.write_image(i.as_raw(), i.width(), i.height(), ExtendedColorType::Rgb8),
         Pixels::Rgba(i) => encoder.write_image(i.as_raw(), i.width(), i.height(), ExtendedColorType::Rgba8),
