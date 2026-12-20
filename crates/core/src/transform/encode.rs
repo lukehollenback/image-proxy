@@ -115,7 +115,7 @@ pub fn png(source: PngSource<'_>, cap: u64) -> Result<CappedChunks, ProxyError> 
             PngSource::RoundedRgb(image, corners) => {
                 let mut row = vec![0u8; width as usize * 4];
                 for (y, rgb_row) in image.as_raw().chunks_exact(width as usize * 3).enumerate() {
-                    for (rgba, rgb) in row.chunks_exact_mut(4).zip(rgb_row.chunks_exact(3)) {
+                    for (rgba, rgb) in row.as_chunks_mut::<4>().0.iter_mut().zip(rgb_row.as_chunks::<3>().0) {
                         rgba[..3].copy_from_slice(rgb);
                         rgba[3] = 255;
                     }
