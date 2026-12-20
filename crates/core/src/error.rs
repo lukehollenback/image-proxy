@@ -48,7 +48,10 @@ impl ProxyError {
     pub fn message(&self) -> String {
         match self {
             Self::RedirectToSource(url) => {
-                format!("this image can't be transformed; see the original at {url}")
+                format!(
+                    "this image can't be transformed; see the original at {}",
+                    excerpt(url.as_str())
+                )
             }
             Self::BadRequest(m)
             | Self::Forbidden(m)
