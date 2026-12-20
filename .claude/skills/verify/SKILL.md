@@ -89,6 +89,8 @@ When a change touches decoding, resizing, or encoding, run the profiler natively
 
 ## Learned the Hard Way
 
+- **CI lints with the latest stable Rust, which can be newer than the local toolchain.** Clippy 1.100 flagged `chunks_exact` with a constant size that 1.97 accepted, and failed CI. When the local `rustc --version` is older than CI's (the "Run dtolnay/rust-toolchain" step of the tests log prints it), install that version with `rustup toolchain install <version> --profile minimal -c clippy -t wasm32-unknown-unknown` and run both clippy commands with `cargo +<version>`.
+
 - **Unoptimized tests take minutes.** The memory and transform tests run codecs and pixel loops on real images, so the workspace's dev profile builds at `opt-level = 1` and dependencies at 3. Without that, `memory_budget.rs` alone took 145 s; with it, about 7.
 - **fast_image_resize's filter weights are real memory.** It keeps each output pixel's weights per axis as `f64` plus normalized copies, up to a megabyte for a large downscale. The estimate's resize stage missed them by 0.3–0.7 MiB until it counted them.
 - **The png crate's `into_stream_writer` needs a `'static` writer.** To stream into a borrowed writer, use `stream_writer_with_size` on the `Writer`, then call the `Writer`'s own `finish`.
