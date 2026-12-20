@@ -1,0 +1,3 @@
+# Workers support WebAssembly SIMD, which fast_image_resize uses for resampling.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

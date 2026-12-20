@@ -221,10 +221,10 @@ pub fn transform(bytes: &[u8], format: SourceFormat, options: &Options) -> Resul
         pixels = Pixels::Rgba(rgba);
     }
 
-    if let Some(background) = options.background {
-        if let Pixels::Rgba(image) = &pixels {
-            pixels = Pixels::Rgb(flatten(image, background));
-        }
+    if let Some(background) = options.background
+        && let Pixels::Rgba(image) = &pixels
+    {
+        pixels = Pixels::Rgb(flatten(image, background));
     }
     let pixels = pixels.narrowed();
 

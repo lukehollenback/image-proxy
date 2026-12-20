@@ -2,7 +2,7 @@
 /target/
 
 # Workers build output and local state.
-/build/
+/crates/worker/build/
 /.wrangler/
 /node_modules/
 
