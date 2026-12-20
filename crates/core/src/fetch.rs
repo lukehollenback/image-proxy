@@ -80,11 +80,19 @@ async fn read_body<B: Body>(response: UpstreamResponse<B>) -> Result<Vec<u8>, Pr
         return Err(too_big());
     }
     let mut body = response.body;
-    let mut bytes = Vec::new();
+    // Chunks are kept as they arrive and joined once, at the exact size, so the body never sits in
+    // a doubling buffer (spec §4.4).
+    let mut chunks = Vec::new();
+    let mut total = 0;
     while let Some(chunk) = body.next_chunk().await? {
-        if (bytes.len() + chunk.len()) as u64 > MAX_SOURCE_BYTES {
+        total += chunk.len();
+        if total as u64 > MAX_SOURCE_BYTES {
             return Err(too_big());
         }
+        chunks.push(chunk);
+    }
+    let mut bytes = Vec::with_capacity(total);
+    for chunk in chunks {
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
