@@ -19,5 +19,5 @@ mod fixtures;
 
 pub use allowlist::{ALLOWED_SOURCES, AllowList, ConfigError};
 pub use fetch::{Body, FetchError, Fetcher, UpstreamResponse};
-pub use handler::{Outcome, ProxyRequest, ResponseCache, handle};
+pub use handler::{CacheEntry, Outcome, ProxyRequest, ResponseCache, handle};
 pub use http::Response;

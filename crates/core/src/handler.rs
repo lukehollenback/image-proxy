@@ -28,12 +28,21 @@ pub trait ResponseCache {
     async fn get(&self, key: &str) -> Option<Response>;
 }
 
-/// What the platform does with a request: send `response`, and store `cache_put` (key and
-/// response) without delaying it (spec §6.2).
+/// What the platform does with a request: send `response`, and store `cache_put` (key and entry)
+/// without delaying it (spec §6.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     pub response: Response,
-    pub cache_put: Option<(String, Response)>,
+    pub cache_put: Option<(String, CacheEntry)>,
+}
+
+/// What a cache miss stores, so the body exists once (AC-R11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheEntry {
+    /// The sent response is the 200 itself; the cache stores that same response.
+    Sent,
+    /// The sent response has no body (`HEAD` or 304); the cache stores this 200 instead.
+    Separate(Response),
 }
 
 /// Handles one request (spec §3–§7).
@@ -53,7 +62,14 @@ pub async fn handle<F: Fetcher, C: ResponseCache>(
     };
     if is_head {
         // AC-R9: HEAD keeps GET's status and headers, including Content-Length, without a body.
-        outcome.response.body.clear();
+        let body = std::mem::take(&mut outcome.response.body);
+        if let Some((_, entry @ CacheEntry::Sent)) = &mut outcome.cache_put {
+            // AC-R11: the body moves to the cache's entry rather than being copied.
+            *entry = CacheEntry::Separate(Response {
+                body,
+                ..outcome.response.clone()
+            });
+        }
     }
     outcome
 }
@@ -95,13 +111,17 @@ async fn proxy<F: Fetcher, C: ResponseCache>(
         });
     }
 
-    let response = build(fetcher, &source, &options, allowlist, &own_host, &origin).await?;
-    let stored = response.clone();
-    let mut response = response;
+    let mut response = build(fetcher, &source, &options, allowlist, &own_host, &origin).await?;
     response.set_header("X-Cache", "MISS");
+    // AC-R8, AC-R11: a 304 has no body, so the cache gets the 200 it came from.
+    let (response, entry) = if etag_matches(&response, request) {
+        (not_modified(&response), CacheEntry::Separate(response))
+    } else {
+        (response, CacheEntry::Sent)
+    };
     Ok(Outcome {
-        response: conditional(response, request),
-        cache_put: Some((key, stored)),
+        response,
+        cache_put: Some((key, entry)),
     })
 }
 
@@ -137,12 +157,19 @@ async fn build<F: Fetcher>(
     Ok(image_response(encoded.bytes, encoded.content_type))
 }
 
-fn conditional(response: Response, request: &ProxyRequest) -> Response {
-    let matches = match (&request.if_none_match, response.header("ETag")) {
+fn etag_matches(response: &Response, request: &ProxyRequest) -> bool {
+    match (&request.if_none_match, response.header("ETag")) {
         (Some(if_none_match), Some(etag)) => if_none_match_matches(if_none_match, etag),
         _ => false,
-    };
-    if matches { not_modified(&response) } else { response }
+    }
+}
+
+fn conditional(response: Response, request: &ProxyRequest) -> Response {
+    if etag_matches(&response, request) {
+        not_modified(&response)
+    } else {
+        response
+    }
 }
 
 #[cfg(test)]
@@ -245,13 +272,21 @@ mod tests {
         }
     }
 
+    /// The response a cache entry stands for.
+    fn stored<'a>(outcome: &'a Outcome, entry: &'a CacheEntry) -> &'a Response {
+        match entry {
+            CacheEntry::Sent => &outcome.response,
+            CacheEntry::Separate(response) => response,
+        }
+    }
+
     #[derive(Default)]
     struct FakeCache(RefCell<HashMap<String, Response>>);
 
     impl FakeCache {
         fn store(&self, outcome: &Outcome) {
-            if let Some((key, response)) = &outcome.cache_put {
-                self.0.borrow_mut().insert(key.clone(), response.clone());
+            if let Some((key, entry)) = &outcome.cache_put {
+                self.0.borrow_mut().insert(key.clone(), stored(outcome, entry).clone());
             }
         }
     }
@@ -668,7 +703,8 @@ mod tests {
             assert!(response.header("Cache-Control").is_some());
         }
         // A 304 still stores the full response on a miss.
-        assert_eq!(miss.cache_put.unwrap().1.status, 200);
+        let (_, entry) = miss.cache_put.as_ref().unwrap();
+        assert_eq!(stored(&miss, entry).status, 200);
         let other = run_with(
             Some(ALLOWED),
             &fetcher,
@@ -698,6 +734,38 @@ mod tests {
         let head_error = run_with(Some(ALLOWED), &fetcher, &cache, &request("HEAD", "/bogus=1/x", None)).response;
         assert_eq!(head_error.status, 400);
         assert!(head_error.body.is_empty());
+    }
+
+    // AC-R11: a GET miss stores the sent response itself; a HEAD or 304 miss stores a separate
+    // 200 that holds the body the client didn't get.
+    #[test]
+    fn cache_miss_holds_one_body_ac_r11() {
+        let fetcher = png_fetcher("https://img.example/a.png");
+        let path = "/r=4/https://img.example/a.png";
+        let get = run_with(
+            Some(ALLOWED),
+            &fetcher,
+            &FakeCache::default(),
+            &request("GET", path, None),
+        );
+        assert_eq!(get.cache_put.as_ref().unwrap().1, CacheEntry::Sent);
+        assert_eq!(get.response.status, 200);
+
+        let etag = get.response.header("ETag").unwrap().to_string();
+        for (method, if_none_match) in [("HEAD", None), ("GET", Some(etag.as_str()))] {
+            let outcome = run_with(
+                Some(ALLOWED),
+                &fetcher,
+                &FakeCache::default(),
+                &request(method, path, if_none_match),
+            );
+            assert!(outcome.response.body.is_empty(), "{method}");
+            let Some((_, CacheEntry::Separate(entry))) = &outcome.cache_put else {
+                panic!("{method}: expected a separate entry");
+            };
+            assert_eq!(entry.status, 200, "{method}");
+            assert_eq!(entry.body, get.response.body, "{method}");
+        }
     }
 
     // AC-R10: other methods are 405 with Allow.

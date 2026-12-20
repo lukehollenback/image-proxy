@@ -9,7 +9,8 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use futures_util::future::{Either, select};
 use image_proxy_core::{
-    ALLOWED_SOURCES, AllowList, Body, FetchError, Fetcher, ProxyRequest, ResponseCache, UpstreamResponse, handle,
+    ALLOWED_SOURCES, AllowList, Body, CacheEntry, FetchError, Fetcher, ProxyRequest, ResponseCache, UpstreamResponse,
+    handle,
 };
 use worker::{
     ByteStream, Cache, Context, Date, Delay, Env, Fetch, Headers, Request, RequestInit, RequestRedirect, Response,
@@ -156,8 +157,13 @@ async fn fetch(request: Request, env: Env, context: Context) -> Result<Response>
 
     let outcome = handle(&proxy_request, &config, &fetcher, &WorkerCache).await;
 
-    if let Some((key, stored)) = outcome.cache_put {
-        let stored = to_worker_response(stored)?;
+    let mut response = to_worker_response(outcome.response)?;
+    if let Some((key, entry)) = outcome.cache_put {
+        // AC-R11: the sent 200 is converted once and teed to the cache.
+        let stored = match entry {
+            CacheEntry::Sent => response.cloned()?,
+            CacheEntry::Separate(stored) => to_worker_response(stored)?,
+        };
         // Stored after responding, without delaying the response (spec §6.2).
         context.wait_until(async move {
             if let Err(error) = Cache::default().put(key.as_str(), stored).await {
@@ -165,5 +171,5 @@ async fn fetch(request: Request, env: Env, context: Context) -> Result<Response>
             }
         });
     }
-    to_worker_response(outcome.response)
+    Ok(response)
 }
