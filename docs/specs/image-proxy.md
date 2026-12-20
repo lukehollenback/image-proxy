@@ -64,7 +64,7 @@ lukehollenback.me,
 Acceptance criteria:
 
 - **AC-C1** → When `ALLOWED_SOURCES` is missing or empty, every request except `GET /` returns 500 with a body that names `ALLOWED_SOURCES`.
-- **AC-C2** → When an `ALLOWED_SOURCES` entry is malformed (empty after trimming, contains a scheme, port, query, or a wildcard anywhere but a leading `*.`), every request except `GET /` returns 500 with a body that quotes the bad entry.
+- **AC-C2** → When an `ALLOWED_SOURCES` entry is malformed, every request except `GET /` returns 500 with a body that quotes the bad entry. An entry is malformed when it is empty after trimming, contains a scheme, port, query, or fragment, has a wildcard anywhere but a leading `*.`, has a host with characters other than letters, digits, dots, and hyphens, or has a path prefix that does not end in `/`.
 - **AC-C3** → The committed `wrangler.toml` has `keep_vars = true` and `workers_dev = false`, and has no `vars`, `route`, or `routes` keys.
 
 ## 3. Request URL
