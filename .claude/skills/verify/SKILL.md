@@ -58,6 +58,33 @@ npx -y wrangler@4 dev --port 8787 --ip 127.0.0.1
 
 To compare against the previous commit, build the profiler in a worktree of it (`git worktree add <dir> HEAD~1`), copy the current `examples/profile.rs` in, and run both on the same files. ImageMagick's `convert` is installed and makes test sources: `-interlace JPEG` for progressive, `-sampling-factor 1x1` for 4:4:4, and `-resize 200%` for big ones.
 
+### Memory
+
+A Worker gets 128 MB, and WebAssembly memory only grows, so a request's peak is the wasm heap's high-water mark. Measure it by building the profiler for WASI and running it under wasmtime, which reports the memory size after the run. Use the `wasm32-wasip1` target, which is the same allocator family as the Worker:
+
+```bash
+rustup target add wasm32-wasip1 && cargo build --release -p image-proxy-core --example profile --target wasm32-wasip1
+```
+
+Then run it with this script, saved anywhere outside the repository (`uv run --no-project --with wasmtime python -I wasm-memory.py <profile.wasm> <dir> <file> <options>`):
+
+```python
+import sys, wasmtime
+wasm, d, f, o = sys.argv[1:5]
+engine = wasmtime.Engine(); store = wasmtime.Store(engine)
+cfg = wasmtime.WasiConfig(); cfg.argv = ["profile", "/d/" + f, o]; cfg.preopen_dir(d, "/d"); cfg.inherit_stdout()
+store.set_wasi(cfg)
+linker = wasmtime.Linker(engine); linker.define_wasi()
+instance = linker.instantiate(store, wasmtime.Module.from_file(engine, wasm))
+try:
+    instance.exports(store)["_start"](store)
+except wasmtime.ExitTrap:
+    pass
+print(f"wasm memory {instance.exports(store)['memory'].data_len(store) / 1048576:.0f} MB")
+```
+
+Native peak RSS from the profiler tracks the wasm number within about 20%, which is good enough for a quick look.
+
 ## Learned the Hard Way
 
 - **`.dev.vars` is read only at startup.** Restart `wrangler dev` after editing it, or requests keep the old allowlist.
@@ -66,3 +93,4 @@ To compare against the previous commit, build the profiler in a worktree of it (
 - **Default PNG compression was the bottleneck,** about 2 s for a full-size rounded photo. Check encoding time before blaming decode or resize.
 - **Smaller decodes aren't always faster.** zune-jpeg's half-scale path measured slower than a full decode for baseline JPEGs in every chroma subsampling, so §5.7 uses it only to fit the memory cap. Time each decode stage before assuming a reduction pays.
 - **Single timings on this machine vary by 30%.** Compare best-of-several runs, which the profile example already does.
+- **Node's WASI runner segfaults** on some of these runs (Node 22), whatever the V8 flags. Use wasmtime.

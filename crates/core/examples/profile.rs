@@ -26,6 +26,8 @@ fn main() {
     let mut best = Duration::MAX;
     let mut output = None;
     for _ in 0..RUNS {
+        // Drop the last output first, so peak memory reflects one request.
+        drop(output.take());
         let start = Instant::now();
         output = Some(transform(&bytes, format, &options).expect("the transform succeeds"));
         best = best.min(start.elapsed());
