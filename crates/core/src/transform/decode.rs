@@ -1,4 +1,4 @@
-//! Decoding, at reduced size where the output allows it (spec §4.3 AC-S17, §5.7).
+//! Decoding, at reduced size where the output allows it (spec §4.3 AC-S17, §4.4, §5.7).
 
 use std::io::Cursor;
 
@@ -38,7 +38,10 @@ const REDUCING_GAP: f64 = 2.0;
 /// The JPEG scales the decoder's reduced inverse DCT offers, smallest first, as denominators.
 const JPEG_SCALES: [(u32, JpegScale); 3] = [(8, JpegScale::Eighth), (4, JpegScale::Quarter), (2, JpegScale::Half)];
 
-/// A decoded image, upright, and the output geometry in its coordinates.
+/// Bytes the estimate allows for a decoder's fixed-size state: tables, windows, and row buffers.
+const DECODER_STATE_BYTES: u64 = 1 << 20;
+
+/// A decoded image, upright, as 8-bit RGB or RGBA, and the output geometry in its coordinates.
 pub struct Decoded {
     pub image: DynamicImage,
     pub target: Geometry,
@@ -54,31 +57,173 @@ struct Header {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
-    /// Baseline or progressive DCT JPEG, which can decode at reduced scale.
-    Jpeg { progressive: bool },
-    /// Non-interlaced PNG, which can stream rows.
-    StreamablePng,
-    /// Anything decoded at full size only.
-    Other,
+    /// DCT or lossless JPEG. Only DCT JPEGs can decode at reduced scale.
+    Jpeg {
+        progressive: bool,
+        lossless: bool,
+        components: u8,
+    },
+    /// PNG. Only non-interlaced PNGs stream rows.
+    Png {
+        interlaced: bool,
+        alpha: bool,
+        /// Bytes per pixel once palettes and low bit depths are expanded, at the stored depth.
+        expanded_bytes: u8,
+    },
+    Gif,
+    Webp {
+        alpha: bool,
+    },
 }
 
 /// How a source will be decoded.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Plan {
-    Full,
-    Jpeg(JpegScale),
-    PngBlocks(u32),
+    /// zune-jpeg, at full size or at a reduced scale.
+    Jpeg(Option<JpegScale>),
+    /// PNG rows streamed and averaged in k×k blocks; k = 1 copies them.
+    PngRows(u32),
+    /// The image crate, at full size.
+    Image,
+}
+
+/// A source whose header has been read and whose decode is planned, before any pixels exist.
+pub struct Prepared {
+    header: Header,
+    plan: Plan,
+    /// The source's size once upright.
+    upright: (u32, u32),
+    /// The output geometry, in upright source coordinates.
+    pub target: Geometry,
 }
 
 impl Header {
     fn upright_size(&self) -> (u32, u32) {
-        match self.orientation {
-            Orientation::Rotate90
-            | Orientation::Rotate270
-            | Orientation::Rotate90FlipH
-            | Orientation::Rotate270FlipH => (self.height, self.width),
-            _ => (self.width, self.height),
+        if self.rotates() {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
         }
+    }
+
+    /// Whether orienting swaps the axes, which needs a second buffer.
+    fn rotates(&self) -> bool {
+        matches!(
+            self.orientation,
+            Orientation::Rotate90 | Orientation::Rotate270 | Orientation::Rotate90FlipH | Orientation::Rotate270FlipH
+        )
+    }
+
+    fn declared_pixels(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height)
+    }
+}
+
+impl Prepared {
+    /// The decoder's output size, before orientation.
+    fn decoded_size(&self) -> (u64, u64) {
+        let (width, height) = (u64::from(self.header.width), u64::from(self.header.height));
+        match self.plan {
+            Plan::Jpeg(Some(scale)) => {
+                let (numerator, denominator) = (scale.numerator() as u64, scale.denominator() as u64);
+                (
+                    (width * numerator).div_ceil(denominator),
+                    (height * numerator).div_ceil(denominator),
+                )
+            }
+            Plan::PngRows(k) => (width.div_ceil(u64::from(k)), height.div_ceil(u64::from(k))),
+            Plan::Jpeg(None) | Plan::Image => (width, height),
+        }
+    }
+
+    /// Pixels the decode produces.
+    pub fn decoded_pixels(&self) -> u64 {
+        let (width, height) = self.decoded_size();
+        width * height
+    }
+
+    /// The decoded size, once upright.
+    pub fn decoded_upright_size(&self) -> (u64, u64) {
+        let (width, height) = self.decoded_size();
+        if self.header.rotates() {
+            (height, width)
+        } else {
+            (width, height)
+        }
+    }
+
+    /// Whether the decoded image is resampled: it isn't when it is already the output, uncropped.
+    pub fn resizes(&self) -> bool {
+        let (width, height) = self.decoded_upright_size();
+        !self.target.is_identity(width as u32, height as u32)
+    }
+
+    /// 3 for RGB, 4 for RGBA.
+    pub fn channels(&self) -> u64 {
+        match self.header.kind {
+            Kind::Jpeg { .. } => 3,
+            Kind::Png { alpha, .. } | Kind::Webp { alpha } => 3 + u64::from(alpha),
+            Kind::Gif => 4,
+        }
+    }
+
+    /// The decoded image's size in bytes.
+    pub fn decoded_bytes(&self) -> u64 {
+        self.decoded_pixels() * self.channels()
+    }
+
+    /// The most heap decoding holds at once, the source bytes included (spec §4.4). Calibrated
+    /// against measured peaks by AC-S20's test.
+    pub fn decode_peak(&self, source_bytes: u64) -> u64 {
+        let pixels = self.decoded_pixels();
+        let image = self.decoded_bytes();
+        let source_width = u64::from(self.header.width);
+        let padded = |value: u32| u64::from(value).div_ceil(16) * 16;
+        let (decoding, converting) = match (self.header.kind, self.plan) {
+            (
+                Kind::Jpeg {
+                    progressive,
+                    components,
+                    ..
+                },
+                Plan::Jpeg(scale),
+            ) => {
+                // A progressive decoder keeps a 16-bit coefficient per source sample (D14).
+                let coefficients = if progressive {
+                    2 * u64::from(components) * padded(self.header.width) * padded(self.header.height)
+                } else {
+                    0
+                };
+                // Reduced scale rebuilds each component into its own 16-bit plane first.
+                let planes = if scale.is_some() {
+                    2 * u64::from(components) * pixels
+                } else {
+                    0
+                };
+                let rows = 64 * source_width * u64::from(components);
+                (image + coefficients + planes + rows, 0)
+            }
+            (Kind::Png { .. }, Plan::PngRows(_)) => (image + 48 * source_width, 0),
+            (
+                Kind::Png {
+                    expanded_bytes, alpha, ..
+                },
+                Plan::Image,
+            ) => {
+                let native = pixels * u64::from(expanded_bytes);
+                let converted = expanded_bytes != 3 + u8::from(alpha);
+                (native, if converted { native + image } else { 0 })
+            }
+            // The GIF decoder fills a frame buffer and an index buffer beside the output.
+            (Kind::Gif, Plan::Image) => (image * 2 + pixels, 0),
+            // WebP keeps the encoded chunk, color planes, and an alpha plane beside the output.
+            (Kind::Webp { .. }, Plan::Image) => (source_bytes + image + 6 * pixels, 0),
+            _ => unreachable!("every plan matches its kind"),
+        };
+        let decode = source_bytes + decoding + DECODER_STATE_BYTES;
+        // The source is released before conversion and orientation.
+        let rotate = if self.header.rotates() { 2 * image } else { image };
+        decode.max(converting).max(rotate)
     }
 }
 
@@ -111,19 +256,15 @@ fn read_header(bytes: &[u8], format: SourceFormat) -> Result<Header, ProxyError>
                 .exif()
                 .and_then(|exif| Orientation::from_exif_chunk(exif))
                 .unwrap_or(Orientation::NoTransforms);
-            // Lossless JPEG has no DCT to reduce.
-            let kind = if info.sof.is_lossless() {
-                Kind::Other
-            } else {
-                Kind::Jpeg {
-                    progressive: info.sof.is_progressive(),
-                }
-            };
             Ok(Header {
                 width: u32::from(info.width),
                 height: u32::from(info.height),
                 orientation,
-                kind,
+                kind: Kind::Jpeg {
+                    progressive: info.sof.is_progressive(),
+                    lossless: info.sof.is_lossless(),
+                    components: info.components,
+                },
             })
         }
         SourceFormat::Png => {
@@ -134,14 +275,22 @@ fn read_header(bytes: &[u8], format: SourceFormat) -> Result<Header, ProxyError>
                 .as_deref()
                 .and_then(Orientation::from_exif_chunk)
                 .unwrap_or(Orientation::NoTransforms);
+            let transparency = info.trns.is_some();
+            let channels: u8 = match info.color_type {
+                png::ColorType::Grayscale => 1 + u8::from(transparency),
+                png::ColorType::GrayscaleAlpha => 2,
+                png::ColorType::Rgb | png::ColorType::Indexed => 3 + u8::from(transparency),
+                png::ColorType::Rgba => 4,
+            };
+            let depth_bytes = if info.bit_depth == png::BitDepth::Sixteen { 2 } else { 1 };
             Ok(Header {
                 width: info.width,
                 height: info.height,
                 orientation,
-                kind: if info.interlaced {
-                    Kind::Other
-                } else {
-                    Kind::StreamablePng
+                kind: Kind::Png {
+                    interlaced: info.interlaced,
+                    alpha: channels.is_multiple_of(2),
+                    expanded_bytes: channels * depth_bytes,
                 },
             })
         }
@@ -151,11 +300,17 @@ fn read_header(bytes: &[u8], format: SourceFormat) -> Result<Header, ProxyError>
                 .map_err(image_error)?;
             let (width, height) = decoder.dimensions();
             let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+            let kind = match format {
+                SourceFormat::Gif => Kind::Gif,
+                _ => Kind::Webp {
+                    alpha: decoder.color_type().has_alpha(),
+                },
+            };
             Ok(Header {
                 width,
                 height,
                 orientation,
-                kind: Kind::Other,
+                kind,
             })
         }
     }
@@ -174,30 +329,27 @@ fn reduction_factor(width: u32, height: u32, target: &Geometry) -> u32 {
 
 fn plan(header: &Header, factor: u32, limits: &DecodeLimits) -> Plan {
     match header.kind {
-        Kind::Jpeg { progressive } => {
+        Kind::Jpeg { lossless: true, .. } => Plan::Jpeg(None),
+        Kind::Jpeg { progressive, .. } => {
             // §5.7, D17: half scale is slower than full size for baseline JPEG, so only use it to fit.
-            let full_fits = u64::from(header.width) * u64::from(header.height) <= limits.decoded_pixels;
-            JPEG_SCALES
+            let full_fits = header.declared_pixels() <= limits.decoded_pixels;
+            let scale = JPEG_SCALES
                 .iter()
                 .find(|&&(denominator, _)| denominator <= factor && (denominator > 2 || progressive || !full_fits))
-                .map_or(Plan::Full, |&(_, scale)| Plan::Jpeg(scale))
+                .map(|&(_, scale)| scale);
+            Plan::Jpeg(scale)
         }
-        Kind::StreamablePng if factor > 1 => Plan::PngBlocks(factor),
-        Kind::StreamablePng | Kind::Other => Plan::Full,
+        Kind::Png { interlaced: false, .. } => Plan::PngRows(factor),
+        Kind::Png { interlaced: true, .. } | Kind::Gif | Kind::Webp { .. } => Plan::Image,
     }
 }
 
 /// The pixels a plan holds in memory, for AC-S17.
-fn counted_pixels(header: &Header, plan: Plan) -> u64 {
-    let (width, height) = (u64::from(header.width), u64::from(header.height));
-    match (plan, header.kind) {
+fn counted_pixels(prepared: &Prepared) -> u64 {
+    match (prepared.plan, prepared.header.kind) {
         // D14: a progressive decoder keeps every coefficient at full size.
-        (Plan::Full, _) | (Plan::Jpeg(_), Kind::Jpeg { progressive: true }) => width * height,
-        (Plan::Jpeg(scale), _) => {
-            let (numerator, denominator) = (scale.numerator() as u64, scale.denominator() as u64);
-            (width * numerator).div_ceil(denominator) * (height * numerator).div_ceil(denominator)
-        }
-        (Plan::PngBlocks(k), _) => width.div_ceil(u64::from(k)) * height.div_ceil(u64::from(k)),
+        (Plan::Jpeg(_), Kind::Jpeg { progressive: true, .. }) => prepared.header.declared_pixels(),
+        _ => prepared.decoded_pixels(),
     }
 }
 
@@ -210,11 +362,13 @@ fn zune_decoder(bytes: &[u8], options: DecoderOptions) -> zune_jpeg::JpegDecoder
     zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options)
 }
 
-/// Shrink-on-load → the JPEG decoder's reduced inverse DCT produces the smaller image directly.
-fn decode_jpeg_scaled(bytes: &[u8], scale: JpegScale) -> Result<DynamicImage, ProxyError> {
-    let options = DecoderOptions::default()
-        .jpeg_set_out_colorspace(ColorSpace::RGB)
-        .jpeg_set_scale(scale);
+/// Decodes a JPEG to RGB straight from the source bytes, at full size or, for shrink-on-load, with
+/// the decoder's reduced inverse DCT.
+fn decode_jpeg(bytes: &[u8], scale: Option<JpegScale>) -> Result<DynamicImage, ProxyError> {
+    let mut options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
+    if let Some(scale) = scale {
+        options = options.jpeg_set_scale(scale);
+    }
     let mut decoder = zune_decoder(bytes, options);
     let raw = decoder.decode().map_err(undecodable)?;
     let (width, height) = decoder
@@ -245,9 +399,21 @@ fn accumulate_row<const C: usize>(data: &[u8], columns: &mut [[u32; 4]]) {
     }
 }
 
-/// Streams PNG rows and averages each k×k block into one pixel, premultiplying alpha so transparent
-/// pixels don't darken their neighbors (spec §5.7, AC-T31). Only one row of sums is ever held.
-fn decode_png_blocks(bytes: &[u8], k: u32) -> Result<DynamicImage, ProxyError> {
+/// Appends one row of `C`-channel pixels as 8-bit RGB, or RGBA when `C` has alpha.
+fn copy_row<const C: usize>(data: &[u8], out: &mut Vec<u8>) {
+    for pixel in data.as_chunks::<C>().0 {
+        match C {
+            1 => out.extend_from_slice(&[pixel[0], pixel[0], pixel[0]]),
+            2 => out.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]),
+            _ => out.extend_from_slice(pixel),
+        }
+    }
+}
+
+/// Streams PNG rows into 8-bit RGB or RGBA. With k > 1, it averages each k×k block into one pixel,
+/// premultiplying alpha so transparent pixels don't darken their neighbors (spec §5.7, AC-T31).
+/// Only one row and one row of column sums are ever held besides the output.
+fn decode_png_rows(bytes: &[u8], k: u32) -> Result<DynamicImage, ProxyError> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().map_err(undecodable)?;
@@ -261,12 +427,22 @@ fn decode_png_blocks(bytes: &[u8], k: u32) -> Result<DynamicImage, ProxyError> {
     let (out_width, out_height) = (width.div_ceil(k), height.div_ceil(k));
     let out_channels = if alpha { 4 } else { 3 };
     let mut out = Vec::with_capacity(out_width * out_height * out_channels);
-    let mut columns = vec![[0u32; 4]; width];
+    let mut columns = if k > 1 { vec![[0u32; 4]; width] } else { Vec::new() };
     let mut band_rows = 0;
     let mut row_index = 0;
 
     while let Some(row) = reader.next_row().map_err(undecodable)? {
         let data = row.data();
+        row_index += 1;
+        if k == 1 {
+            match channels {
+                1 => copy_row::<1>(data, &mut out),
+                2 => copy_row::<2>(data, &mut out),
+                3 => copy_row::<3>(data, &mut out),
+                _ => copy_row::<4>(data, &mut out),
+            }
+            continue;
+        }
         match channels {
             1 => accumulate_row::<1>(data, &mut columns),
             2 => accumulate_row::<2>(data, &mut columns),
@@ -274,7 +450,6 @@ fn decode_png_blocks(bytes: &[u8], k: u32) -> Result<DynamicImage, ProxyError> {
             _ => accumulate_row::<4>(data, &mut columns),
         }
         band_rows += 1;
-        row_index += 1;
         if band_rows == k || row_index == height {
             for block in columns.chunks(k) {
                 let mut sum = [0u64; 4];
@@ -315,10 +490,10 @@ fn decode_png_blocks(bytes: &[u8], k: u32) -> Result<DynamicImage, ProxyError> {
     } else {
         RgbImage::from_raw(out_width, out_height, out).map(DynamicImage::ImageRgb8)
     };
-    image.ok_or_else(|| undecodable("the averaged PNG has the wrong size"))
+    image.ok_or_else(|| undecodable("the decoded PNG has the wrong size"))
 }
 
-fn decode_full(bytes: &[u8], format: SourceFormat, limits: &DecodeLimits) -> Result<DynamicImage, ProxyError> {
+fn decode_with_image(bytes: &[u8], format: SourceFormat, limits: &DecodeLimits) -> Result<DynamicImage, ProxyError> {
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format.image_format());
     let mut image_limits = ImageLimits::default();
     image_limits.max_image_width = Some(limits.side);
@@ -332,49 +507,73 @@ fn decode_full(bytes: &[u8], format: SourceFormat, limits: &DecodeLimits) -> Res
     })
 }
 
-/// Decodes the source upright, as small as the output allows, and returns the output geometry
-/// in the decoded image's coordinates (AC-S17, AC-S18, AC-T1, spec §5.7).
-pub fn decode(
+/// Reads the source's header and plans its decode, checking AC-S17's limits, before any pixel
+/// buffer exists.
+pub fn prepare(
     bytes: &[u8],
     format: SourceFormat,
     options: &Options,
     limits: &DecodeLimits,
-) -> Result<Decoded, ProxyError> {
+) -> Result<Prepared, ProxyError> {
     let header = read_header(bytes, format)?;
     if header.width > limits.side || header.height > limits.side {
         return Err(too_large(limits));
     }
-    let (width, height) = header.upright_size();
-    let target = geometry(width, height, options)?;
+    let upright = header.upright_size();
+    let target = geometry(upright.0, upright.1, options)?;
 
     // AC-T9: nearest must copy source pixels, so it never averages them.
     let factor = match options.filter {
         Filter::Nearest => 1,
-        _ => reduction_factor(width, height, &target),
+        _ => reduction_factor(upright.0, upright.1, &target),
     };
     let plan = plan(&header, factor, limits);
-    let declared = u64::from(header.width) * u64::from(header.height);
-    if counted_pixels(&header, plan) > limits.decoded_pixels || declared > limits.reducible_pixels {
+    let prepared = Prepared {
+        header,
+        plan,
+        upright,
+        target,
+    };
+    if counted_pixels(&prepared) > limits.decoded_pixels || prepared.header.declared_pixels() > limits.reducible_pixels
+    {
         return Err(too_large(limits));
     }
+    Ok(prepared)
+}
 
-    let mut image = match plan {
-        Plan::Full => decode_full(bytes, format, limits)?,
-        Plan::Jpeg(scale) => decode_jpeg_scaled(bytes, scale)?,
-        Plan::PngBlocks(k) => decode_png_blocks(bytes, k)?,
+/// Decodes a prepared source upright, as 8-bit RGB or RGBA, releasing the source bytes as soon as
+/// the pixels exist (AC-S18, AC-S22, AC-T1, spec §5.7). The returned geometry is in the decoded
+/// image's coordinates; the output size stays the same.
+pub fn decode(
+    bytes: Vec<u8>,
+    format: SourceFormat,
+    prepared: Prepared,
+    limits: &DecodeLimits,
+) -> Result<Decoded, ProxyError> {
+    let image = match prepared.plan {
+        Plan::Jpeg(scale) => decode_jpeg(&bytes, scale)?,
+        Plan::PngRows(k) => decode_png_rows(&bytes, k)?,
+        Plan::Image => decode_with_image(&bytes, format, limits)?,
     };
-    image.apply_orientation(header.orientation);
+    drop(bytes);
+    let mut image = match image {
+        DynamicImage::ImageRgb8(_) | DynamicImage::ImageRgba8(_) => image,
+        other if other.color().has_alpha() => DynamicImage::ImageRgba8(other.into_rgba8()),
+        other => DynamicImage::ImageRgb8(other.into_rgb8()),
+    };
+    image.apply_orientation(prepared.header.orientation);
 
-    // Map the crop into the decoded image's coordinates; the output size stays the same.
+    let (width, height) = prepared.upright;
     let (scale_x, scale_y) = (
         f64::from(image.width()) / f64::from(width),
         f64::from(image.height()) / f64::from(height),
     );
     let target = Geometry {
-        crop: target
+        crop: prepared
+            .target
             .crop
             .map(|(left, top, w, h)| (left * scale_x, top * scale_y, w * scale_x, h * scale_y)),
-        ..target
+        ..prepared.target
     };
     Ok(Decoded { image, target })
 }
@@ -385,11 +584,13 @@ mod tests {
     use crate::fixtures;
     use image::GenericImageView;
 
+    fn decode_within(bytes: &[u8], format: SourceFormat, options: &str, limits: &DecodeLimits) -> DynamicImage {
+        let prepared = prepare(bytes, format, &Options::parse(options).unwrap(), limits).unwrap();
+        decode(bytes.to_vec(), format, prepared, limits).unwrap().image
+    }
+
     fn decoded_size(bytes: &[u8], format: SourceFormat, options: &str) -> (u32, u32) {
-        decode(bytes, format, &Options::parse(options).unwrap(), &DECODE_LIMITS)
-            .unwrap()
-            .image
-            .dimensions()
+        decode_within(bytes, format, options, &DECODE_LIMITS).dimensions()
     }
 
     // AC-T27: JPEG shrink-on-load picks the smallest scale that keeps a 2× margin, and half scale
@@ -406,8 +607,10 @@ mod tests {
             decoded_pixels: 1_000_000,
             ..DECODE_LIMITS
         };
-        let decoded = decode(&jpeg, SourceFormat::Jpeg, &Options::parse("w=400").unwrap(), &tight).unwrap();
-        assert_eq!(decoded.image.dimensions(), (800, 600));
+        assert_eq!(
+            decode_within(&jpeg, SourceFormat::Jpeg, "w=400", &tight).dimensions(),
+            (800, 600)
+        );
 
         let progressive = read_header(
             &fixtures::jpeg_marked_progressive(&fixtures::photo(1600, 1200)),
@@ -416,7 +619,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             plan(&progressive, 2, &DECODE_LIMITS),
-            Plan::Jpeg(JpegScale::Half)
+            Plan::Jpeg(Some(JpegScale::Half))
         ));
     }
 
@@ -424,15 +627,7 @@ mod tests {
     #[test]
     fn png_decodes_as_block_averages_ac_t28() {
         let source = fixtures::photo(1000, 600);
-        let decoded = decode(
-            &fixtures::png(&source),
-            SourceFormat::Png,
-            &Options::parse("w=100").unwrap(),
-            &DECODE_LIMITS,
-        )
-        .unwrap()
-        .image
-        .to_rgba8();
+        let decoded = decode_within(&fixtures::png(&source), SourceFormat::Png, "w=100", &DECODE_LIMITS).to_rgba8();
         assert_eq!(decoded.dimensions(), (200, 120));
         for (bx, by) in [(0, 0), (37, 81), (199, 119)] {
             let mut sums = [0u32; 4];

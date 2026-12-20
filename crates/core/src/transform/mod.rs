@@ -1,21 +1,24 @@
-//! The transform pipeline: decode → orient → resize → round → flatten → encode (spec §5).
+//! The transform pipeline: decode → orient → resize → round → flatten → encode (spec §5), within
+//! the memory budget (spec §4.4).
 
 mod corners;
 mod decode;
+mod encode;
 mod geometry;
+mod memory;
 
 use fast_image_resize as fr;
-use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
-use image::codecs::webp::WebPEncoder;
-use image::{DynamicImage, ExtendedColorType, ImageEncoder, RgbImage, RgbaImage};
+use image::{DynamicImage, RgbImage, RgbaImage};
 
+use self::corners::{Corners, scaled_alpha};
+use self::encode::{PngSource, WebpSource};
 use crate::error::ProxyError;
 use crate::options::{Filter, Format, Options, Rgb};
 use crate::sniff::SourceFormat;
 
 pub use decode::{DECODE_LIMITS, DecodeLimits};
 pub use geometry::{Geometry, geometry};
+pub use memory::{HOST_BODY_COPIES, MEMORY_BUDGET, MemoryEstimate};
 
 /// An encoded output image.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,23 +41,6 @@ impl Pixels {
             Self::Rgba(image) => image.dimensions(),
         }
     }
-
-    fn into_rgba(self) -> RgbaImage {
-        match self {
-            Self::Rgb(image) => DynamicImage::ImageRgb8(image).into_rgba8(),
-            Self::Rgba(image) => image,
-        }
-    }
-
-    /// Drops the alpha channel when every pixel is opaque.
-    fn narrowed(self) -> Self {
-        match self {
-            Self::Rgba(image) if image.pixels().all(|p| p.0[3] == 255) => {
-                Self::Rgb(DynamicImage::ImageRgba8(image).into_rgb8())
-            }
-            other => other,
-        }
-    }
 }
 
 fn resize_algorithm(filter: Filter) -> fr::ResizeAlg {
@@ -75,24 +61,35 @@ fn resize_error(error: impl std::fmt::Display) -> ProxyError {
     ProxyError::Unprocessable(format!("the source image could not be resized: {error}"))
 }
 
-/// Resizes with alpha premultiplied, so transparent edges don't darken (spec §5.2, AC-T8).
+/// Resizes with alpha premultiplied, so transparent edges don't darken (spec §5.2, AC-T8). The
+/// source is premultiplied in place and released before the output is divided back (AC-S22).
+/// Nearest copies pixels, so it needs no premultiplying.
 fn resize(pixels: Pixels, target: &Geometry, filter: Filter) -> Result<Pixels, ProxyError> {
     let (width, height) = pixels.dimensions();
     let (pixel_type, buffer) = match pixels {
         Pixels::Rgb(image) => (fr::PixelType::U8x3, image.into_raw()),
         Pixels::Rgba(image) => (fr::PixelType::U8x4, image.into_raw()),
     };
-    let source = fr::images::Image::from_vec_u8(width, height, buffer, pixel_type).map_err(resize_error)?;
+    let premultiply = pixel_type == fr::PixelType::U8x4 && filter != Filter::Nearest;
+    let mul_div = fr::MulDiv::new();
+    let mut source = fr::images::Image::from_vec_u8(width, height, buffer, pixel_type).map_err(resize_error)?;
+    if premultiply {
+        mul_div.multiply_alpha_inplace(&mut source).map_err(resize_error)?;
+    }
     let mut output = fr::images::Image::new(target.width, target.height, pixel_type);
     let mut options = fr::ResizeOptions::new()
         .resize_alg(resize_algorithm(filter))
-        .use_alpha(true);
+        .use_alpha(false);
     if let Some((left, top, crop_width, crop_height)) = target.crop {
         options = options.crop(left, top, crop_width, crop_height);
     }
     fr::Resizer::new()
         .resize(&source, &mut output, &options)
         .map_err(resize_error)?;
+    drop(source);
+    if premultiply {
+        mul_div.divide_alpha_inplace(&mut output).map_err(resize_error)?;
+    }
 
     let raw = output.into_vec();
     let rebuilt = match pixel_type {
@@ -102,116 +99,167 @@ fn resize(pixels: Pixels, target: &Geometry, filter: Filter) -> Result<Pixels, P
     rebuilt.ok_or_else(|| resize_error("the resized buffer has the wrong size"))
 }
 
-/// Composites straight-alpha RGBA over an opaque color (spec §5.4).
-fn flatten(image: &RgbaImage, Rgb(background): Rgb) -> RgbImage {
+/// Composites one straight-alpha color channel over an opaque background channel (spec §5.4).
+fn over(channel: u8, alpha: u8, background: u8) -> u8 {
+    let alpha = u32::from(alpha);
+    ((u32::from(channel) * alpha + u32::from(background) * (255 - alpha) + 127) / 255) as u8
+}
+
+/// Composites straight-alpha RGBA over an opaque color, reusing the RGBA buffer for the RGB result
+/// (spec §5.4, AC-S22). Pixel `i` is read whole before bytes `3i..3i + 3` are written, and those
+/// never reach pixel `i + 1`.
+fn flatten(image: RgbaImage, Rgb(background): Rgb) -> RgbImage {
     let (width, height) = image.dimensions();
-    let mut raw = Vec::with_capacity(width as usize * height as usize * 3);
-    for pixel in image.pixels() {
-        let alpha = u32::from(pixel.0[3]);
-        for (&channel, &back) in pixel.0[..3].iter().zip(&background) {
-            let color = u32::from(channel) * alpha + u32::from(back) * (255 - alpha);
-            raw.push(((color + 127) / 255) as u8);
+    let mut raw = image.into_raw();
+    let pixels = raw.len() / 4;
+    for i in 0..pixels {
+        let [r, g, b, a] = [raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]];
+        raw[3 * i] = over(r, a, background[0]);
+        raw[3 * i + 1] = over(g, a, background[1]);
+        raw[3 * i + 2] = over(b, a, background[2]);
+    }
+    raw.truncate(pixels * 3);
+    RgbImage::from_raw(width, height, raw).expect("the buffer holds every pixel")
+}
+
+/// Rounds an opaque image's corners straight onto a background, in place (spec §5.3, §5.4).
+fn round_onto(image: &mut RgbImage, corners: &Corners, Rgb(background): Rgb) {
+    for y in 0..image.height() {
+        corners.for_each_partial(y, |x, c| {
+            let alpha = scaled_alpha(255, c);
+            let pixel = image.get_pixel_mut(x, y);
+            for (channel, &back) in pixel.0.iter_mut().zip(&background) {
+                *channel = over(*channel, alpha, back);
+            }
+        });
+    }
+}
+
+/// What the encoder receives once corners and background are applied.
+enum Finished {
+    Rgb(RgbImage),
+    Rgba(RgbaImage),
+    /// An opaque image whose corners the PNG encoder cuts row by row (AC-S22).
+    RoundedRgb(RgbImage, Corners),
+}
+
+/// Rounds corners and flattens, in place, into what `format` takes (spec §5.3–§5.5).
+fn finish(pixels: Pixels, corners: Option<Corners>, background: Option<Rgb>, format: Format) -> Finished {
+    // JPEG has no alpha channel, so transparency is flattened onto white (spec §5.5, AC-T22).
+    let background = match format {
+        Format::Jpeg => Some(background.unwrap_or(Rgb([255, 255, 255]))),
+        _ => background,
+    };
+    match (pixels, corners, background) {
+        (Pixels::Rgb(mut image), Some(corners), Some(background)) => {
+            round_onto(&mut image, &corners, background);
+            Finished::Rgb(image)
+        }
+        (Pixels::Rgb(image), None, _) => Finished::Rgb(image),
+        (Pixels::Rgb(image), Some(corners), None) => match format {
+            Format::Webp => {
+                let mut rgba = DynamicImage::ImageRgb8(image).into_rgba8();
+                corners.round(&mut rgba);
+                Finished::Rgba(rgba)
+            }
+            _ => Finished::RoundedRgb(image, corners),
+        },
+        (Pixels::Rgba(mut image), corners, background) => {
+            if let Some(corners) = &corners {
+                corners.round(&mut image);
+            }
+            match background {
+                Some(background) => Finished::Rgb(flatten(image, background)),
+                // An opaque image needs no alpha channel (D14).
+                None if image.pixels().all(|p| p.0[3] == 255) => Finished::Rgb(flatten(image, Rgb([0, 0, 0]))),
+                None => Finished::Rgba(image),
+            }
         }
     }
-    RgbImage::from_raw(width, height, raw).expect("the buffer is sized for the image")
 }
 
-fn encode_error(error: image::ImageError) -> ProxyError {
-    ProxyError::Unprocessable(format!("the output image could not be encoded: {error}"))
+fn too_much_memory(estimate: u64, budget: u64) -> ProxyError {
+    const MIB: u64 = 1 << 20;
+    ProxyError::Unprocessable(format!(
+        "the request needs too much memory: about {} MiB, over the {} MiB budget; request a smaller size or a smaller source",
+        estimate.div_ceil(MIB),
+        budget / MIB
+    ))
 }
 
-fn encode_png(pixels: &Pixels) -> Result<Vec<u8>, ProxyError> {
-    let mut out = Vec::new();
-    let encoder = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilter::Adaptive);
-    match pixels {
-        Pixels::Rgb(i) => encoder.write_image(i.as_raw(), i.width(), i.height(), ExtendedColorType::Rgb8),
-        Pixels::Rgba(i) => encoder.write_image(i.as_raw(), i.width(), i.height(), ExtendedColorType::Rgba8),
-    }
-    .map_err(encode_error)?;
-    Ok(out)
+/// Estimates a transform's memory from the source's header alone, for AC-S20's test.
+pub fn estimate(bytes: &[u8], format: SourceFormat, options: &Options) -> Result<MemoryEstimate, ProxyError> {
+    let prepared = decode::prepare(bytes, format, options, &DECODE_LIMITS)?;
+    Ok(MemoryEstimate::new(&prepared, bytes.len() as u64, options))
 }
 
-fn encode_jpeg(pixels: Pixels, quality: u8) -> Result<Vec<u8>, ProxyError> {
-    // JPEG has no alpha channel, so transparency is flattened onto white (spec §5.5, AC-T22).
-    let rgb = match pixels {
-        Pixels::Rgb(image) => image,
-        Pixels::Rgba(image) => flatten(&image, Rgb([255, 255, 255])),
-    };
-    let mut out = Vec::new();
-    JpegEncoder::new_with_quality(&mut out, quality)
-        .write_image(rgb.as_raw(), rgb.width(), rgb.height(), ExtendedColorType::Rgb8)
-        .map_err(encode_error)?;
-    Ok(out)
+/// Transforms a supported, still source image as the options ask (spec §5.1), taking the source
+/// bytes so they can be released once decoded (AC-S22). Output carries no metadata, because the
+/// encoders write none (AC-T2).
+pub fn transform(bytes: Vec<u8>, format: SourceFormat, options: &Options) -> Result<Encoded, ProxyError> {
+    transform_within(bytes, format, options, &DECODE_LIMITS, MEMORY_BUDGET)
 }
 
-fn encode_webp(pixels: &Pixels) -> Result<Vec<u8>, ProxyError> {
-    let mut out = Vec::new();
-    let encoder = WebPEncoder::new_lossless(&mut out);
-    match pixels {
-        Pixels::Rgb(i) => encoder.encode(i.as_raw(), i.width(), i.height(), ExtendedColorType::Rgb8),
-        Pixels::Rgba(i) => encoder.encode(i.as_raw(), i.width(), i.height(), ExtendedColorType::Rgba8),
-    }
-    .map_err(encode_error)?;
-    Ok(out)
-}
-
-/// Transforms a supported, still source image as the options ask (spec §5.1). Output carries no
-/// metadata, because the encoders write none (AC-T2).
-pub fn transform(bytes: &[u8], format: SourceFormat, options: &Options) -> Result<Encoded, ProxyError> {
-    transform_within(bytes, format, options, &DECODE_LIMITS)
-}
-
-fn transform_within(
-    bytes: &[u8],
+/// `transform` under the given limits and memory budget, for tests and profiling.
+pub fn transform_within(
+    bytes: Vec<u8>,
     format: SourceFormat,
     options: &Options,
     limits: &DecodeLimits,
+    budget: u64,
 ) -> Result<Encoded, ProxyError> {
-    let decode::Decoded { image, target } = decode::decode(bytes, format, options, limits)?;
-    let mut pixels = if image.color().has_alpha() {
-        Pixels::Rgba(image.into_rgba8())
-    } else {
-        Pixels::Rgb(image.into_rgb8())
-    };
+    let prepared = decode::prepare(&bytes, format, options, limits)?;
+    let estimate = MemoryEstimate::new(&prepared, bytes.len() as u64, options);
+    if estimate.request_peak(0) > budget {
+        // AC-S19.
+        return Err(too_much_memory(estimate.request_peak(0), budget));
+    }
+    // AC-S21.
+    let cap = estimate.encoded_allowance(budget);
 
-    let (source_width, source_height) = pixels.dimensions();
-    if !target.is_identity(source_width, source_height) {
+    let decode::Decoded { image, target } = decode::decode(bytes, format, prepared, limits)?;
+    let mut pixels = match image {
+        DynamicImage::ImageRgb8(image) => Pixels::Rgb(image),
+        DynamicImage::ImageRgba8(image) => Pixels::Rgba(image),
+        _ => unreachable!("decode returns 8-bit RGB or RGBA"),
+    };
+    let (decoded_width, decoded_height) = pixels.dimensions();
+    if !target.is_identity(decoded_width, decoded_height) {
         pixels = resize(pixels, &target, options.filter)?;
     }
 
-    let radius = options.radius_pixels(target.width, target.height);
-    if radius > 0.0 {
-        let mut rgba = pixels.into_rgba();
-        corners::round_corners(&mut rgba, radius);
-        pixels = Pixels::Rgba(rgba);
-    }
-
-    if let Some(background) = options.background
-        && let Pixels::Rgba(image) = &pixels
-    {
-        pixels = Pixels::Rgb(flatten(image, background));
-    }
-    let pixels = pixels.narrowed();
-
+    let corners = Corners::new(
+        target.width,
+        target.height,
+        options.radius_pixels(target.width, target.height),
+    );
+    let opaque = match &pixels {
+        Pixels::Rgb(_) => true,
+        Pixels::Rgba(image) => image.pixels().all(|p| p.0[3] == 255),
+    };
+    let transparent = options.background.is_none() && (corners.is_some() || !opaque);
     // D9: auto keeps JPEG only for opaque JPEG sources; everything else stays crisp as PNG.
-    let format = match options.format {
-        Format::Auto if format == SourceFormat::Jpeg && matches!(pixels, Pixels::Rgb(_)) => Format::Jpeg,
+    let output = match options.format {
+        Format::Auto if format == SourceFormat::Jpeg && !transparent => Format::Jpeg,
         Format::Auto => Format::Png,
         explicit => explicit,
     };
-    Ok(match format {
-        Format::Jpeg => Encoded {
-            bytes: encode_jpeg(pixels, options.quality)?,
-            content_type: "image/jpeg",
-        },
-        Format::Webp => Encoded {
-            bytes: encode_webp(&pixels)?,
-            content_type: "image/webp",
-        },
-        Format::Png | Format::Auto => Encoded {
-            bytes: encode_png(&pixels)?,
-            content_type: "image/png",
-        },
+
+    // Each arm releases its image before the chunks are joined (spec §4.4).
+    let (chunks, content_type) = match (output, finish(pixels, corners, options.background, output)) {
+        (Format::Jpeg, Finished::Rgb(image)) => (encode::jpeg(&image, options.quality, cap)?, "image/jpeg"),
+        (Format::Webp, Finished::Rgb(image)) => (encode::webp(WebpSource::Rgb(&image), cap)?, "image/webp"),
+        (Format::Webp, Finished::Rgba(image)) => (encode::webp(WebpSource::Rgba(&image), cap)?, "image/webp"),
+        (Format::Png, Finished::Rgb(image)) => (encode::png(PngSource::Rgb(&image), cap)?, "image/png"),
+        (Format::Png, Finished::Rgba(image)) => (encode::png(PngSource::Rgba(&image), cap)?, "image/png"),
+        (Format::Png, Finished::RoundedRgb(image, corners)) => {
+            (encode::png(PngSource::RoundedRgb(&image, &corners), cap)?, "image/png")
+        }
+        _ => unreachable!("finish gives each format a layout it takes"),
+    };
+    Ok(Encoded {
+        bytes: chunks.into_bytes(),
+        content_type,
     })
 }
 
@@ -222,7 +270,7 @@ mod tests {
     use image::{GenericImageView, Rgba};
 
     fn run(bytes: &[u8], format: SourceFormat, options: &str) -> Encoded {
-        transform(bytes, format, &Options::parse(options).unwrap()).unwrap()
+        transform(bytes.to_vec(), format, &Options::parse(options).unwrap()).unwrap()
     }
 
     fn run_png(image: &RgbaImage, options: &str) -> DynamicImage {
@@ -478,7 +526,7 @@ mod tests {
         for (width, height, options) in [(16_385, 1, "w=10"), (4001, 4000, "r=16"), (10_001, 10_000, "w=10")] {
             let png = fixtures::png_declaring(width, height);
             assert_too_large(
-                transform(&png, SourceFormat::Png, &Options::parse(options).unwrap()),
+                transform(png.clone(), SourceFormat::Png, &Options::parse(options).unwrap()),
                 &format!("{width}x{height} {options}"),
             );
         }
@@ -495,7 +543,9 @@ mod tests {
         };
         let image = fixtures::photo(400, 300);
         let small = Options::parse("w=20").unwrap();
-        let within = |bytes: &[u8], format, options: &Options| transform_within(bytes, format, options, &limits);
+        let within = |bytes: &[u8], format, options: &Options| {
+            transform_within(bytes.to_vec(), format, options, &limits, MEMORY_BUDGET)
+        };
 
         let png = fixtures::png(&image);
         let out = within(&png, SourceFormat::Png, &small).unwrap();
@@ -555,7 +605,42 @@ mod tests {
     fn corrupt_sources_are_unprocessable_ac_s18() {
         let mut png = fixtures::png(&fixtures::photo(20, 20));
         png.truncate(60);
-        let error = transform(&png, SourceFormat::Png, &Options::parse("w=10").unwrap()).unwrap_err();
+        let error = transform(png, SourceFormat::Png, &Options::parse("w=10").unwrap()).unwrap_err();
         assert_eq!(error.status(), 422);
+    }
+
+    // AC-S19: a request whose estimate exceeds the budget is refused from the header alone. The
+    // source declares its size but holds no pixels, so a decode would fail differently.
+    #[test]
+    fn requests_over_the_budget_are_refused_before_decoding_ac_s19() {
+        let header_only = fixtures::png_declaring(3900, 3900);
+        let error = transform(header_only, SourceFormat::Png, &Options::parse("w=3000").unwrap()).unwrap_err();
+        assert_eq!(error.status(), 422);
+        assert!(error.message().contains("too much memory"), "{}", error.message());
+
+        let source = fixtures::png(&fixtures::photo(40, 30));
+        let options = Options::parse("w=20").unwrap();
+        let needed = estimate(&source, SourceFormat::Png, &options).unwrap().request_peak(0);
+        let refused = transform_within(source.clone(), SourceFormat::Png, &options, &DECODE_LIMITS, needed - 1);
+        assert!(refused.unwrap_err().message().contains("too much memory"));
+        assert!(transform_within(source, SourceFormat::Png, &options, &DECODE_LIMITS, needed + 100_000).is_ok());
+    }
+
+    // AC-S21: output that encodes larger than the budget leaves is refused, not held.
+    #[test]
+    fn output_past_the_allowance_is_refused_ac_s21() {
+        let source = fixtures::png(&fixtures::photo(400, 300));
+        let options = Options::parse("r=16").unwrap();
+        let estimate = estimate(&source, SourceFormat::Png, &options).unwrap();
+        // Room for about 10 KB of output; the noisy photo encodes to far more.
+        let budget = estimate.request_peak(10_000);
+        assert!(estimate.encoded_allowance(budget) < 20_000);
+        let error = transform_within(source, SourceFormat::Png, &options, &DECODE_LIMITS, budget).unwrap_err();
+        assert_eq!(error.status(), 422);
+        assert!(
+            error.message().contains("output image is too large"),
+            "{}",
+            error.message()
+        );
     }
 }

@@ -47,31 +47,72 @@ fn coverage(x: u32, y: u32, width: f32, height: f32, radius: f32) -> f32 {
     }
 }
 
-/// Multiplies each pixel's alpha by its coverage, leaving pixels outside the four corner squares
-/// untouched (AC-T10, AC-T11).
-pub fn round_corners(image: &mut RgbaImage, radius: f32) {
-    if radius <= 0.0 {
-        return;
+/// The rounded-rectangle mask for one output size (spec §5.3). Only pixels in the four r×r corner
+/// squares can be partly covered.
+pub struct Corners {
+    width: u32,
+    height: u32,
+    radius: f32,
+    span: u32,
+}
+
+impl Corners {
+    /// The mask for a `width`×`height` image, or `None` when `radius` cuts no pixel. The corner
+    /// pixel is cut most, so it alone decides.
+    pub fn new(width: u32, height: u32, radius: f32) -> Option<Self> {
+        let cuts = radius > 0.0 && coverage(0, 0, width as f32, height as f32, radius) < 1.0;
+        cuts.then(|| Self {
+            width,
+            height,
+            radius,
+            span: (radius.ceil() as u32).min(width).min(height),
+        })
     }
-    let (width, height) = image.dimensions();
-    let (fw, fh) = (width as f32, height as f32);
-    let span = (radius.ceil() as u32).min(width).min(height);
-    let in_band = |v: u32, size: u32| v < span || v >= size.saturating_sub(span);
-    for y in (0..height).filter(|&y| in_band(y, height)) {
-        for x in (0..width).filter(|&x| in_band(x, width)) {
-            let c = coverage(x, y, fw, fh, radius);
-            if c < 1.0 {
+
+    /// Multiplies each pixel's alpha by its coverage in place, leaving pixels outside the four
+    /// corner squares untouched (AC-T10, AC-T11).
+    pub fn round(&self, image: &mut RgbaImage) {
+        for y in 0..self.height {
+            self.for_each_partial(y, |x, c| {
                 let pixel = image.get_pixel_mut(x, y);
-                pixel.0[3] = (f32::from(pixel.0[3]) * c).round() as u8;
+                pixel.0[3] = scaled_alpha(pixel.0[3], c);
+            });
+        }
+    }
+
+    /// Calls `visit(x, coverage)` for each pixel in row `y` that the mask covers only partly or
+    /// not at all, from left to right.
+    pub fn for_each_partial(&self, y: u32, mut visit: impl FnMut(u32, f32)) {
+        if y >= self.span && y < self.height.saturating_sub(self.span) {
+            return;
+        }
+        let (fw, fh) = (self.width as f32, self.height as f32);
+        let right = self.width.saturating_sub(self.span).max(self.span);
+        for x in (0..self.span).chain(right..self.width) {
+            let c = coverage(x, y, fw, fh, self.radius);
+            if c < 1.0 {
+                visit(x, c);
             }
         }
     }
+}
+
+/// Scales an alpha value by a coverage fraction, as every rounding path does.
+pub fn scaled_alpha(alpha: u8, coverage: f32) -> u8 {
+    (f32::from(alpha) * coverage).round() as u8
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fixtures;
+
+    fn round_corners(image: &mut RgbaImage, radius: f32) {
+        let (width, height) = image.dimensions();
+        if let Some(corners) = Corners::new(width, height, radius) {
+            corners.round(image);
+        }
+    }
 
     // AC-T10: the corner is cut, the center untouched, and the arc anti-aliased.
     #[test]

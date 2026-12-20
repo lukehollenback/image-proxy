@@ -133,7 +133,7 @@ async fn build<F: Fetcher>(
         // AC-E1: animated sources aren't transformed (D8).
         return Err(ProxyError::RedirectToSource(fetched.url));
     }
-    let encoded = transform(&fetched.bytes, format, options)?;
+    let encoded = transform(fetched.bytes, format, options)?;
     Ok(image_response(encoded.bytes, encoded.content_type))
 }
 
