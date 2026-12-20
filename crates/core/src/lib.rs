@@ -7,4 +7,9 @@ pub mod allowlist;
 pub mod error;
 pub mod options;
 pub mod route;
+pub mod sniff;
+pub mod transform;
 pub mod usage;
+
+#[cfg(test)]
+mod fixtures;
