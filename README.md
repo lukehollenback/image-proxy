@@ -8,6 +8,7 @@
   <a href="https://github.com/lukehollenback/image-proxy/actions/workflows/fuzz.yml"><img src="https://img.shields.io/github/actions/workflow/status/lukehollenback/image-proxy/fuzz.yml?branch=main&amp;label=fuzz" alt="Fuzz"></a>
   <a href="https://github.com/lukehollenback/image-proxy/actions/workflows/codeql.yml"><img src="https://img.shields.io/github/actions/workflow/status/lukehollenback/image-proxy/codeql.yml?branch=main&amp;label=CodeQL" alt="CodeQL"></a>
   <a href="https://scorecard.dev/viewer/?uri=github.com/lukehollenback/image-proxy"><img src="https://img.shields.io/ossf-scorecard/github.com/lukehollenback/image-proxy?label=openssf%20scorecard" alt="OpenSSF Scorecard"></a>
+  <a href="https://www.bestpractices.dev/projects/18458"><img src="https://img.shields.io/cii/level/18458?label=openssf%20best%20practices" alt="OpenSSF Best Practices"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/lukehollenback/image-proxy?label=license" alt="License"></a>
 </div>
 
@@ -187,15 +188,16 @@ You still attach the custom domain once in the dashboard.
 
 Every push is graded by tools the industry already relies on, and the badges above show the latest result on `main` (spec §2.5):
 
-| Badge | Tool | What it grades |
-| --- | --- | --- |
-| tests | `cargo test` | Every acceptance criterion in the spec has a test, including the memory-budget tests. |
-| lint | `rustfmt`, Clippy | Formatting, and Clippy with every warning treated as an error. |
-| coverage | cargo-llvm-cov | Lines of the core crate the tests run, measured by LLVM. CI fails below 95%. |
-| dependencies | cargo-deny | RustSec security advisories, licenses compatible with Apache-2.0, and crates only from crates.io. It also runs daily. |
-| fuzz | cargo-fuzz (libFuzzer) | Random and mutated URLs, options, and image bytes, checking that nothing panics or hangs. It found its first bug in under a minute: `r=0p` shared the passthrough's cache key. |
-| CodeQL | GitHub CodeQL | Static analysis of the Rust code and of the workflows, for injection and other flaws. |
-| openssf scorecard | OpenSSF Scorecard | The repository's security practices, from 0 to 10: token permissions, dependency updates, static analysis, branch protection, code review, and more. |
+| Badge | Tool | What it grades | Green when |
+| --- | --- | --- | --- |
+| tests | `cargo test` | Every acceptance criterion in the spec has a test, including the memory-budget tests. | Every test passes on `main`. |
+| lint | `rustfmt`, Clippy | Formatting, and Clippy for the core crate natively and the Worker for WebAssembly. | `rustfmt` would change nothing, and neither crate has a single warning. |
+| coverage | cargo-llvm-cov | Lines of the core crate the tests run, measured by LLVM. | It shows the percentage, brightgreen from 90%. CI fails below 95%, so a change that drops under it can't merge. |
+| dependencies | cargo-deny | RustSec security advisories, licenses compatible with Apache-2.0, and crates only from crates.io. It also runs daily. | No dependency has an open advisory (one unmaintained-crate notice is ignored, with its reason in `deny.toml`), every license is on the allowlist, and every crate comes from crates.io. |
+| fuzz | cargo-fuzz (libFuzzer) | Random and mutated URLs, options, and image bytes, checking that nothing panics or hangs. It found its first bug in under a minute: `r=0p` shared the passthrough's cache key. | Each target runs for a minute on pull requests and `main`, and 30 minutes weekly, without a crash or a 10-second hang. |
+| CodeQL | GitHub CodeQL | Static analysis of the Rust code and of the workflows, for injection and other flaws. | Both analyses complete. Alerts go to code scanning, and `main` refuses a pull request that adds a high-severity alert. |
+| openssf scorecard | OpenSSF Scorecard | The repository's security practices: token permissions, pinned actions, dependency updates, static analysis, fuzzing, branch protection, code review, and more. | A score from 0 to 10, not pass or fail. Three checks hold it down for now. Code-Review needs a second person to approve pull requests, Maintained scores 0 until the repository is 90 days old, and Contributors counts people from several organizations. |
+| openssf best practices | OpenSSF Best Practices | The project's own answers to the OpenSSF's checklist of open source practices, kept in `.bestpractices.json`. | "Passing" once every MUST criterion is met, every SHOULD is met or justified, and every SUGGESTED is answered. Until then it shows "in progress". Silver and gold add stricter criteria, and gold needs more than one maintainer. |
 
 There is no comparably standard grade for performance. Speed and memory are covered by the memory-budget tests and the profiler described in Big Images.
 
