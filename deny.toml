@@ -1,0 +1,37 @@
+# cargo-deny's checks for the `dependencies` workflow (spec §2.5, D19). Run `cargo deny check`.
+
+[graph]
+# The core crate runs natively in tests; the Worker ships as WebAssembly.
+targets = ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"]
+
+[advisories]
+# Every RustSec advisory fails the check, including unmaintained and unsound crates.
+unmaintained = "all"
+unsound = "all"
+ignore = [
+    # chrono is unmaintained, not vulnerable. It comes only through `worker` 0.9.0, the latest
+    # release, which requires it. Drop this entry when `worker` moves off chrono.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, required by the latest worker; no fix upstream" },
+]
+
+[licenses]
+# Licenses compatible with shipping the Worker under Apache-2.0.
+confidence-threshold = 0.93
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
