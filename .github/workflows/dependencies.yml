@@ -1,0 +1,24 @@
+# RustSec advisories, licenses, duplicate versions, and sources, checked with cargo-deny against
+# deny.toml (spec §2.5). Daily runs catch advisories published after the last push.
+name: dependencies
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check

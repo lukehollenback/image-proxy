@@ -1,0 +1,64 @@
+# Line coverage of the core crate with cargo-llvm-cov, held above a floor, and published as a
+# Shields endpoint file on the `badges` branch from main (spec §2.5, D19).
+name: coverage
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    outputs:
+      percent: ${{ steps.measure.outputs.percent }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Measure line coverage
+        id: measure
+        run: |
+          # Test-only fixtures don't count toward coverage.
+          ignore='fixtures\.rs$'
+          cargo llvm-cov -p image-proxy-core --no-report
+          cargo llvm-cov report --summary-only --ignore-filename-regex "$ignore" --fail-under-lines 95 | tee summary.txt
+          { echo '```'; cat summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          cargo llvm-cov report --json --summary-only --ignore-filename-regex "$ignore" --output-path coverage.json
+          echo "percent=$(jq '.data[0].totals.lines.percent * 10 | floor / 10' coverage.json)" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: measure
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      # Rewrites the badges branch, and nothing else.
+      contents: write
+    concurrency:
+      group: coverage-badge
+      cancel-in-progress: true
+    steps:
+      - name: Publish the coverage badge
+        env:
+          PERCENT: ${{ needs.measure.outputs.percent }}
+          TOKEN: ${{ github.token }}
+        run: |
+          color=$(awk -v p="$PERCENT" 'BEGIN { print (p >= 90 ? "brightgreen" : p >= 80 ? "green" : p >= 70 ? "yellowgreen" : p >= 60 ? "yellow" : "red") }')
+          mkdir badges && cd badges
+          git init -q -b badges
+          printf '{"schemaVersion":1,"label":"coverage","message":"%s%%","color":"%s"}\n' "$PERCENT" "$color" > coverage.json
+          git add coverage.json
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "Coverage ${PERCENT}% at ${GITHUB_SHA}"
+          git push -q --force "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" badges

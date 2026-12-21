@@ -1,0 +1,14 @@
+# Settings every deployment shares (spec §2.3). Deployment-specific values never go here:
+# set ALLOWED_SOURCES as a variable in the Cloudflare dashboard (or `wrangler deploy --var`),
+# and attach a custom domain in the dashboard. See README.md, "Deploy Your Own".
+name = "image-proxy"
+main = "crates/worker/build/index.js"
+compatibility_date = "2026-12-01"
+
+# Dashboard variables survive deploys, so ALLOWED_SOURCES stays out of the repository.
+keep_vars = true
+# Each deployment attaches its own custom domain in the dashboard; wrangler manages no routes.
+workers_dev = false
+
+[build]
+command = "cargo install -q worker-build@^0.9 && cd crates/worker && worker-build --release"

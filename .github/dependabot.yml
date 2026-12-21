@@ -1,0 +1,18 @@
+# Keeps Cargo dependencies and Actions versions current (spec §2.5). Updates come grouped, one
+# pull request per ecosystem each week.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        patterns: ["*"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

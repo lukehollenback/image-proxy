@@ -1,0 +1,2 @@
+# Copy to .dev.vars (git-ignored) for `npx wrangler dev`. Comma-separated; see spec §4.1.
+ALLOWED_SOURCES="raw.githubusercontent.com/your-github-user/,avatars.githubusercontent.com"
