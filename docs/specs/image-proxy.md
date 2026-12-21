@@ -142,7 +142,7 @@ The options segment is either `_`, meaning no options, or a comma-separated list
 Every request maps to one canonical URL: the request's origin, then `/{canonical-options}/{source}`. Canonical options use short keys, drop options equal to their defaults, sort by key, and become `_` when none remain. The source is serialized by the WHATWG URL serializer.
 
 - **AC-U18** → `/radius=16,w=800/{s}`, `/w=800,r=16/{s}`, and `/r=16,fit=contain,w=800/{s}` share the canonical URL `/r=16,w=800/{s}`.
-- **AC-U19** → `/r=0/{s}` and `/_/{s}` share the canonical URL `/_/{s}`.
+- **AC-U19** → `/r=0/{s}`, `/r=0p/{s}`, and `/_/{s}` share the canonical URL `/_/{s}`, and all three pass the source through (§5.6).
 
 ## 4. Source Policy and Fetching
 

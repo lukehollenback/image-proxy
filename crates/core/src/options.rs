@@ -33,7 +33,7 @@ pub enum Filter {
 pub enum Radius {
     /// CSS pixels, multiplied by `dpr`.
     Pixels(u32),
-    /// Percent of the output's shorter side, 0–50.
+    /// Percent of the output's shorter side, 1–50. A zero percent parses as `Pixels(0)`.
     Percent(u32),
 }
 
@@ -45,7 +45,7 @@ impl Default for Radius {
 
 impl Radius {
     fn is_zero(self) -> bool {
-        matches!(self, Self::Pixels(0) | Self::Percent(0))
+        self == Self::default()
     }
 }
 
@@ -195,8 +195,15 @@ fn parse_dpr(value: &str) -> Result<u32, ProxyError> {
 fn parse_radius(value: &str) -> Result<Radius, ProxyError> {
     const ACCEPTED: &str = "an integer from 0 to 4096 (pixels), or 0p to 50p (percent)";
     match value.strip_suffix('p') {
+        // AC-U19: a zero percent is the default radius, so it can't differ from `_`.
         Some(n) => parse_int("r", n, 0, 50)
-            .map(Radius::Percent)
+            .map(|percent| {
+                if percent == 0 {
+                    Radius::default()
+                } else {
+                    Radius::Percent(percent)
+                }
+            })
             .map_err(|_| invalid("r", value, ACCEPTED)),
         None => parse_int("r", value, 0, 4096)
             .map(Radius::Pixels)
@@ -538,12 +545,16 @@ mod tests {
         }
     }
 
-    // AC-U19: a zero radius is a default and drops out.
+    // AC-U19: a zero radius, in pixels or percent, is the default: it drops out of the canonical
+    // form and leaves nothing to transform, so the shared cache key holds the passthrough.
     #[test]
     fn zero_radius_is_canonically_empty_ac_u19() {
-        assert_eq!(parse("r=0").canonical(), "_");
-        assert_eq!(parse("r=0p").canonical(), "_");
-        assert_eq!(parse("_").canonical(), "_");
+        for segment in ["r=0", "r=0p", "_"] {
+            let options = parse(segment);
+            assert_eq!(options.canonical(), "_", "{segment}");
+            assert_eq!(options, Options::default(), "{segment}");
+            assert!(!options.has_transforms(), "{segment}");
+        }
     }
 
     #[test]
