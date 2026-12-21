@@ -85,9 +85,10 @@ GitHub Actions grades every push with tools the industry already trusts, and the
 - **`coverage`** → the same tests under `cargo-llvm-cov`, LLVM's source-based coverage. It fails below the line-coverage floor in the workflow. On `main`, it publishes the percentage as a Shields endpoint file on the `badges` branch, which it rewrites each time as a single commit.
 - **`dependencies`** → `cargo-deny` checks every dependency against the RustSec advisory database, an allowlist of licenses compatible with Apache-2.0, duplicate and wildcard versions, and registries other than crates.io. It also runs daily, so a new advisory surfaces without a push.
 - **`CodeQL`** → GitHub's static analysis for Rust and for the workflows themselves, uploaded to code scanning. It runs on pushes to `main`, pull requests, and weekly.
+- **`fuzz`** → cargo-fuzz runs libFuzzer against route parsing, option parsing, and sniffing and transforming source bytes (AC-E5), seeded with a tiny image of each format. Pull requests and pushes to `main` fuzz each target for a minute, and a weekly run fuzzes longer.
 - **OpenSSF Scorecard** → grades the repository's security practices from 0 to 10, publishes the result to the OpenSSF's public API, and uploads findings to code scanning. It runs on pushes to `main`, weekly, and when branch protection changes.
 
-Every workflow's token is read-only at the top level. Jobs that need more ask for it themselves. Dependabot keeps Cargo dependencies and Actions versions current.
+Every workflow's token is read-only at the top level. Jobs that need more ask for it themselves. Dependabot keeps Cargo dependencies and Actions versions current. `SECURITY.md` says how to report a vulnerability privately and what timeline to expect.
 
 ## 3. Request URL
 
@@ -141,7 +142,7 @@ The options segment is either `_`, meaning no options, or a comma-separated list
 Every request maps to one canonical URL: the request's origin, then `/{canonical-options}/{source}`. Canonical options use short keys, drop options equal to their defaults, sort by key, and become `_` when none remain. The source is serialized by the WHATWG URL serializer.
 
 - **AC-U18** → `/radius=16,w=800/{s}`, `/w=800,r=16/{s}`, and `/r=16,fit=contain,w=800/{s}` share the canonical URL `/r=16,w=800/{s}`.
-- **AC-U19** → `/r=0/{s}` and `/_/{s}` share the canonical URL `/_/{s}`.
+- **AC-U19** → `/r=0/{s}`, `/r=0p/{s}`, and `/_/{s}` share the canonical URL `/_/{s}`, and all three pass the source through (§5.6).
 
 ## 4. Source Policy and Fetching
 
@@ -354,6 +355,7 @@ Errors are `text/plain; charset=utf-8` with a one-line body that says what went 
 - **AC-E2** → When the source redirected before the proxy found it unsupported, the 302 `Location` is the final URL, not the original.
 - **AC-E3** → Every error response other than 302 has the `Content-Type`, `Cache-Control`, `X-Content-Type-Options`, and `Access-Control-Allow-Origin` headers listed above.
 - **AC-E4** → An error response body never echoes more than 200 characters of request input, so the proxy cannot be used to serve attacker-chosen text.
+- **AC-E5** → No request URL, options segment, or source bytes make the proxy panic or hang. Malformed input of any kind ends in an error response. Fuzz targets check this for route parsing, option parsing, and the sniff-and-transform path (§2.5).
 
 ## Appendix A. Resolved Decisions
 

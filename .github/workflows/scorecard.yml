@@ -22,7 +22,7 @@ jobs:
       # Signs the published results with the workflow's OIDC identity.
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: ossf/scorecard-action@v2.6.0

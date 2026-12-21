@@ -5,6 +5,7 @@
   <a href="https://github.com/lukehollenback/image-proxy/actions/workflows/lint.yml"><img src="https://img.shields.io/github/actions/workflow/status/lukehollenback/image-proxy/lint.yml?branch=main&amp;label=lint" alt="Lint"></a>
   <a href="https://github.com/lukehollenback/image-proxy/actions/workflows/coverage.yml"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Flukehollenback%2Fimage-proxy%2Fbadges%2Fcoverage.json" alt="Coverage"></a>
   <a href="https://github.com/lukehollenback/image-proxy/actions/workflows/dependencies.yml"><img src="https://img.shields.io/github/actions/workflow/status/lukehollenback/image-proxy/dependencies.yml?branch=main&amp;label=dependencies" alt="Dependencies"></a>
+  <a href="https://github.com/lukehollenback/image-proxy/actions/workflows/fuzz.yml"><img src="https://img.shields.io/github/actions/workflow/status/lukehollenback/image-proxy/fuzz.yml?branch=main&amp;label=fuzz" alt="Fuzz"></a>
   <a href="https://github.com/lukehollenback/image-proxy/actions/workflows/codeql.yml"><img src="https://img.shields.io/github/actions/workflow/status/lukehollenback/image-proxy/codeql.yml?branch=main&amp;label=CodeQL" alt="CodeQL"></a>
   <a href="https://scorecard.dev/viewer/?uri=github.com/lukehollenback/image-proxy"><img src="https://img.shields.io/ossf-scorecard/github.com/lukehollenback/image-proxy?label=openssf%20scorecard" alt="OpenSSF Scorecard"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/lukehollenback/image-proxy" alt="License"></a>
@@ -192,6 +193,7 @@ Every push is graded by tools the industry already relies on, and the badges abo
 | lint | `rustfmt`, Clippy | Formatting, and Clippy with every warning treated as an error. |
 | coverage | cargo-llvm-cov | Lines of the core crate the tests run, measured by LLVM. CI fails below 95%. |
 | dependencies | cargo-deny | RustSec security advisories, licenses compatible with Apache-2.0, and crates only from crates.io. It also runs daily. |
+| fuzz | cargo-fuzz (libFuzzer) | Random and mutated URLs, options, and image bytes, checking that nothing panics or hangs. It found its first bug in under a minute: `r=0p` shared the passthrough's cache key. |
 | CodeQL | GitHub CodeQL | Static analysis of the Rust code and of the workflows, for injection and other flaws. |
 | openssf scorecard | OpenSSF Scorecard | The repository's security practices, from 0 to 10: token permissions, dependency updates, static analysis, branch protection, code review, and more. |
 
@@ -219,6 +221,12 @@ cargo deny check
 
 ```bash
 cargo llvm-cov -p image-proxy-core --ignore-filename-regex 'fixtures\.rs$'
+```
+
+Fuzzing needs nightly Rust and `cargo install --locked cargo-fuzz`. Run a target (`route`, `options`, or `transform`) from `crates/core`:
+
+```bash
+cargo +nightly fuzz run transform fuzz/corpus/transform fuzz/seeds/transform -- -max_total_time=60
 ```
 
 To run the Worker locally, copy `.dev.vars.example` to `.dev.vars` (git-ignored), set your allowlist, and start the dev server. Restart it after changing `.dev.vars`.

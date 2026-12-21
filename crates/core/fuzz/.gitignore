@@ -1,0 +1,5 @@
+# cargo-fuzz output: the growing corpus, crash artifacts, and coverage data. Seeds are committed.
+/target/
+/corpus/
+/artifacts/
+/coverage/

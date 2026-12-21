@@ -19,7 +19,7 @@ jobs:
     outputs:
       percent: ${{ steps.measure.outputs.percent }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable

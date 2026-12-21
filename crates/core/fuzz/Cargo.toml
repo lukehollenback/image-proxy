@@ -1,0 +1,40 @@
+# Fuzz targets for AC-E5, run with cargo-fuzz (spec §2.5). Its own workspace, so the main build
+# never needs nightly Rust or libFuzzer.
+[package]
+name = "image-proxy-core-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+image-proxy-core = { path = ".." }
+libfuzzer-sys = "0.4"
+url = "2.5.9"
+
+[[bin]]
+name = "route"
+path = "fuzz_targets/route.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "options"
+path = "fuzz_targets/options.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "transform"
+path = "fuzz_targets/transform.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
