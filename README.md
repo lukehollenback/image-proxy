@@ -8,7 +8,7 @@
   <a href="https://github.com/lukehollenback/image-proxy/actions/workflows/fuzz.yml"><img src="https://img.shields.io/github/actions/workflow/status/lukehollenback/image-proxy/fuzz.yml?branch=main&amp;label=fuzz" alt="Fuzz"></a>
   <a href="https://github.com/lukehollenback/image-proxy/actions/workflows/codeql.yml"><img src="https://img.shields.io/github/actions/workflow/status/lukehollenback/image-proxy/codeql.yml?branch=main&amp;label=CodeQL" alt="CodeQL"></a>
   <a href="https://scorecard.dev/viewer/?uri=github.com/lukehollenback/image-proxy"><img src="https://img.shields.io/ossf-scorecard/github.com/lukehollenback/image-proxy?label=openssf%20scorecard" alt="OpenSSF Scorecard"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/lukehollenback/image-proxy" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/lukehollenback/image-proxy?label=license" alt="License"></a>
 </div>
 
 Image Proxy fetches an image from an allowed source and returns it with rounded corners, resizing, or a format change, all chosen in the URL. READMEs, web pages, and emails can use transformed images with no build step, including on GitHub, where CSS `border-radius` isn't available.
