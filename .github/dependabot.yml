@@ -9,6 +9,13 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
+  - package-ecosystem: cargo
+    directory: /crates/core/fuzz
+    schedule:
+      interval: weekly
+    groups:
+      fuzz:
+        patterns: ["*"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
