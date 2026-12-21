@@ -1,7 +1,12 @@
 <div align="center">
   <img src="assets/icon.svg" alt="Image Proxy logo" width="64" height="64">
   <h1>Image Proxy<br><sub>Image Transforms by URL on Cloudflare Workers</sub></h1>
-  <a href="https://github.com/lukehollenback/image-proxy/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/lukehollenback/image-proxy/tests.yml?label=tests" alt="Tests"></a>
+  <a href="https://github.com/lukehollenback/image-proxy/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/lukehollenback/image-proxy/tests.yml?branch=main&amp;label=tests" alt="Tests"></a>
+  <a href="https://github.com/lukehollenback/image-proxy/actions/workflows/lint.yml"><img src="https://img.shields.io/github/actions/workflow/status/lukehollenback/image-proxy/lint.yml?branch=main&amp;label=lint" alt="Lint"></a>
+  <a href="https://github.com/lukehollenback/image-proxy/actions/workflows/coverage.yml"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Flukehollenback%2Fimage-proxy%2Fbadges%2Fcoverage.json" alt="Coverage"></a>
+  <a href="https://github.com/lukehollenback/image-proxy/actions/workflows/dependencies.yml"><img src="https://img.shields.io/github/actions/workflow/status/lukehollenback/image-proxy/dependencies.yml?branch=main&amp;label=dependencies" alt="Dependencies"></a>
+  <a href="https://github.com/lukehollenback/image-proxy/actions/workflows/codeql.yml"><img src="https://img.shields.io/github/actions/workflow/status/lukehollenback/image-proxy/codeql.yml?branch=main&amp;label=CodeQL" alt="CodeQL"></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/lukehollenback/image-proxy"><img src="https://img.shields.io/ossf-scorecard/github.com/lukehollenback/image-proxy?label=openssf%20scorecard" alt="OpenSSF Scorecard"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/lukehollenback/image-proxy" alt="License"></a>
 </div>
 
@@ -177,6 +182,21 @@ The `deploy` workflow runs the tests and then deploys on every push to `main`, o
 
 You still attach the custom domain once in the dashboard.
 
+## Quality Grades
+
+Every push is graded by tools the industry already relies on, and the badges above show the latest result on `main` (spec §2.5):
+
+| Badge | Tool | What it grades |
+| --- | --- | --- |
+| tests | `cargo test` | Every acceptance criterion in the spec has a test, including the memory-budget tests. |
+| lint | `rustfmt`, Clippy | Formatting, and Clippy with every warning treated as an error. |
+| coverage | cargo-llvm-cov | Lines of the core crate the tests run, measured by LLVM. CI fails below 95%. |
+| dependencies | cargo-deny | RustSec security advisories, licenses compatible with Apache-2.0, and crates only from crates.io. It also runs daily. |
+| CodeQL | GitHub CodeQL | Static analysis of the Rust code and of the workflows, for injection and other flaws. |
+| openssf scorecard | OpenSSF Scorecard | The repository's security practices, from 0 to 10: token permissions, dependency updates, static analysis, branch protection, code review, and more. |
+
+There is no comparably standard grade for performance. Speed and memory are covered by the memory-budget tests and the profiler described in Big Images.
+
 ## Development
 
 ```bash
@@ -189,6 +209,16 @@ cargo clippy -p image-proxy-core --all-targets -- -D warnings
 
 ```bash
 cargo clippy -p image-proxy-worker --target wasm32-unknown-unknown -- -D warnings
+```
+
+The dependency and coverage checks need `cargo install --locked cargo-deny cargo-llvm-cov` once.
+
+```bash
+cargo deny check
+```
+
+```bash
+cargo llvm-cov -p image-proxy-core --ignore-filename-regex 'fixtures\.rs$'
 ```
 
 To run the Worker locally, copy `.dev.vars.example` to `.dev.vars` (git-ignored), set your allowlist, and start the dev server. Restart it after changing `.dev.vars`.
