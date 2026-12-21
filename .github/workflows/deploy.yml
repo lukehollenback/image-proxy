@@ -1,4 +1,4 @@
-# Deploys the Worker on every push to main, after the tests pass (spec §2.4).
+# Deploys the Worker on every push to main, after lint and the tests pass (spec §2.4).
 #
 # Runs only in a repository that sets the CLOUDFLARE_ACCOUNT_ID variable, so forks skip it.
 # Repository settings → Secrets and variables → Actions:
@@ -13,20 +13,28 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: deploy
   cancel-in-progress: false
 
 jobs:
+  lint:
+    uses: ./.github/workflows/lint.yml
+
   test:
     uses: ./.github/workflows/tests.yml
 
   deploy:
-    needs: test
+    needs: [lint, test]
     if: vars.CLOUDFLARE_ACCOUNT_ID != ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
