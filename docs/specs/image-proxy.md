@@ -69,12 +69,25 @@ Acceptance criteria:
 
 ### 2.4 Deployment
 
-A deployment can be made by hand with `wrangler deploy`, or by the repository's `deploy` GitHub Actions workflow. The workflow runs on every push to `main` and on demand. It runs the test workflow first and deploys only if the tests pass. It runs only in a repository that sets the `CLOUDFLARE_ACCOUNT_ID` Actions variable, so forks and copies skip it until their owner opts in. It authenticates with a `CLOUDFLARE_API_TOKEN` Actions secret.
+A deployment can be made by hand with `wrangler deploy`, or by the repository's `deploy` GitHub Actions workflow. The workflow runs on every push to `main` and on demand. It runs the `lint` and `tests` workflows first and deploys only if both pass. It runs only in a repository that sets the `CLOUDFLARE_ACCOUNT_ID` Actions variable, so forks and copies skip it until their owner opts in. It authenticates with a `CLOUDFLARE_API_TOKEN` Actions secret.
 
 `ALLOWED_SOURCES` can live in either of two places, and a deployment picks one (D16):
 
 - **An Actions variable named `ALLOWED_SOURCES`.** Each deploy applies it, so the repository settings are the source of truth.
 - **The Cloudflare dashboard.** When the Actions variable is unset, deploys leave the dashboard value alone (`keep_vars = true`, §2.3).
+
+### 2.5 Quality Checks
+
+GitHub Actions grades every push with tools the industry already trusts, and the README shows each result as a badge (D19):
+
+- **`lint`** → `rustfmt` and Clippy with warnings as errors, for the core crate natively and the Worker for WebAssembly.
+- **`tests`** → the core crate's tests. The `deploy` workflow runs `lint` and `tests` first.
+- **`coverage`** → the same tests under `cargo-llvm-cov`, LLVM's source-based coverage. It fails below the line-coverage floor in the workflow. On `main`, it publishes the percentage as a Shields endpoint file on the `badges` branch, which it rewrites each time as a single commit.
+- **`dependencies`** → `cargo-deny` checks every dependency against the RustSec advisory database, an allowlist of licenses compatible with Apache-2.0, duplicate and wildcard versions, and registries other than crates.io. It also runs daily, so a new advisory surfaces without a push.
+- **`CodeQL`** → GitHub's static analysis for Rust and for the workflows themselves, uploaded to code scanning. It runs on pushes to `main`, pull requests, and weekly.
+- **OpenSSF Scorecard** → grades the repository's security practices from 0 to 10, publishes the result to the OpenSSF's public API, and uploads findings to code scanning. It runs on pushes to `main`, weekly, and when branch protection changes.
+
+Every workflow's token is read-only at the top level. Jobs that need more ask for it themselves. Dependabot keeps Cargo dependencies and Actions versions current.
 
 ## 3. Request URL
 
@@ -362,3 +375,4 @@ Errors are `text/plain; charset=utf-8` with a one-line body that says what went 
 - **D17. Reduced-size decoding keeps a 2× margin and stops at 100 megapixels (2026-12-20).** Decoding straight to the output size would be fastest, but the result would be only as sharp as the reduced decode, a box-like filter. Leaving at least twice the output size lets the requested `filter` do the final resample, which is the same trade Pillow makes with its default `reducing_gap` of 2. PNG uses whole-number block averages because they need one row of column sums, whatever the source's height. Measured natively on a 3840×1725 4:2:0 photo, a baseline decode took 31 ms at full size, 38 ms at 1/2, 24 ms at 1/4, and 18 ms at 1/8, and 4:2:2 and 4:4:4 encodings showed the same slow half scale. Progressive decodes got faster at every scale, 101 ms at full size to 90 ms at 1/2. The 100-megapixel ceiling bounds the CPU a small, highly compressed source can demand, since every row still has to be inflated.
 - **D18. An 88 MiB heap budget, checked before decoding and while encoding (2026-12-20).** Counting allocations natively gives the same peak as in WebAssembly, and the wasm heap measured 2–18% above that peak, from fragmentation. With the budget at 88 MiB, a request's heap stays under about 104 MiB, leaving room for the runtime within 128 MB. The host copies of the body count twice because the Worker hands one buffer to both the response and the cache, and nothing guarantees the runtime's tee shares it. Estimating from the header refuses impossible requests before they cost anything. Capping the encoder catches outputs that compress worse than expected, without assuming a ratio. The estimate's per-stage byte counts are calibrated against measured peaks, and AC-S20's test keeps them honest.
 - **D13. Licensed Apache-2.0 alone (2026-12-20, revised 2026-12-20).** The repository started as MIT OR Apache-2.0, the Rust ecosystem's convention for libraries. But under a dual license a user can choose MIT and step outside Apache-2.0's patent grant and its patent-retaliation clause, and the dual license's main benefit, GPLv2 compatibility, matters for libraries that others link, not for a service that people deploy. Apache-2.0 alone keeps the explicit patent grant binding on everyone. The repository has no NOTICE file, so redistributors only keep the license and mark files they change.
+- **D19. Quality grades come from standard tools, with no third-party accounts (2026-12-21).** Scorecard, CodeQL, cargo-deny, and cargo-llvm-cov are what OpenSSF, GitHub, and the Rust ecosystem use, and none needs a sign-up, so forks get the same checks for free. Coverage is published to a branch of this repository rather than to Codecov for the same reason, and the job that writes it holds `contents: write` alone, at the job level. Actions are referenced by version tag, not commit SHA, which costs points on Scorecard's Pinned-Dependencies check. Pinning to SHAs and keeping them current with Dependabot is the stronger practice, and is open to adopt. Performance has no comparable standard grade. Speed and memory are covered by the memory tests (§4.4) and the profiling steps in the verify skill instead.
