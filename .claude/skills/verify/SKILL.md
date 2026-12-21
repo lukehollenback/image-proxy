@@ -39,6 +39,14 @@ cargo llvm-cov -p image-proxy-core --ignore-filename-regex 'fixtures\.rs$' --fai
 
 `cargo deny check` fails on any RustSec advisory, including "unmaintained" notices. Ignore one in `deny.toml` only when no upgrade exists, with the reason and when to drop it, as for chrono through `worker`. A new dependency with a license missing from `deny.toml`'s allow list fails too; add the license only if it is compatible with Apache-2.0.
 
+When a change touches parsing, sniffing, decoding, or the transform, fuzz the affected targets for a minute each (AC-E5). It needs `rustup toolchain install nightly --profile minimal` and `cargo install --locked cargo-fuzz`. Run from `crates/core`; the corpus directory comes first so new inputs go there, not into the committed seeds:
+
+```bash
+cargo +nightly fuzz run transform fuzz/corpus/transform fuzz/seeds/transform -- -max_total_time=60 -timeout=10
+```
+
+A crash leaves its input in `fuzz/artifacts/<target>/`; `cargo +nightly fuzz run <target> <that file>` replays it. Turn each crash into a unit test that cites the criterion it broke, then fix the code. The fuzz crate is its own workspace, so `cargo fmt --manifest-path crates/core/fuzz/Cargo.toml` formats it.
+
 The worker crate is `cdylib`-only glue and has no native tests. Lint it for `wasm32-unknown-unknown`, because that is the only target it builds for.
 
 ## Acceptance-Criterion Coverage
@@ -100,6 +108,8 @@ The profiler prints the transform's peak heap, counted by `crates/core/tests/sup
 When a change touches decoding, resizing, or encoding, run the profiler natively on a few large sources and check the estimate stays above the measured peak. `crates/core/tests/memory_budget.rs` (AC-S20) checks the same across a matrix of small sources, so a stage the estimate misses shows up there first. Native peak RSS is not a substitute: it read 22% low for a full-size rounded 16-megapixel JPEG.
 
 ## Learned the Hard Way
+
+- **The options fuzzer found a cache-key bug in its first minute.** `r=0p` canonicalized to `_` but still counted as a transform, so it could cache a re-encoded image under the passthrough's key. Property checks inside fuzz targets, such as the canonical form parsing back to the same options, catch bugs that a no-panic check alone misses.
 
 - **Badges and Scorecard read `main`.** GitHub's license detection, the workflow badges (`?branch=main`), the coverage file on the `badges` branch, and Scorecard's published score all come from the default branch. On a feature branch they show nothing new until it merges. Licensee (`gem install licensee`, then `licensee detect .`) checks the license locally the way GitHub does.
 
