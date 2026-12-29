@@ -133,7 +133,7 @@ The proxy is built to run on a personal domain without becoming an open relay:
 
 ## Deploy Your Own
 
-You need a Cloudflare account on the Workers Paid plan ($5 a month). The free plan's 10 ms of CPU per request is too little for image decoding. You also need Rust with the `wasm32-unknown-unknown` target and Node.js.
+You need a Cloudflare account. The free plan works: the author's own deployment has run on it since release without issues. Cloudflare does document a [limit of 10 ms of CPU per request](https://developers.cloudflare.com/workers/platform/limits/#cpu-time) there, and decoding a large image can take longer than that, so if uncached requests start failing with Cloudflare's error 1102, move to the Workers Paid plan ($5 a month). You also need Rust with the `wasm32-unknown-unknown` target and Node.js.
 
 ```bash
 git clone https://github.com/lukehollenback/image-proxy.git

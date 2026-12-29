@@ -14,7 +14,7 @@ Status → draft, not yet implemented. This spec is the single source of truth f
 
 ### 1.2 Non-Goals
 
-- **Running on the Workers Free plan.** Its 10 ms CPU limit per request is too small for decoding and re-encoding images (see Appendix A, D1).
+- **Guaranteeing every transform on the Workers Free plan.** The proxy runs there, but nothing is tuned to stay within its documented 10 ms of CPU per request (see Appendix A, D1).
 - **Proxying arbitrary hosts.** An open proxy lets anyone serve abusive images from the deployment's domain and damages that domain's reputation with spam filters and safe-browsing lists (D4).
 - **Signed URLs.** Deferred → the allowlist covers hand-written markdown. Add them when a non-allowlisted source is needed (D4).
 - **Forwarding client request headers upstream.** Forwarding cookies or credentials to third-party origins leaks them, and GitHub's and email providers' image proxies strip them anyway (D5).
@@ -30,7 +30,7 @@ Status → draft, not yet implemented. This spec is the single source of truth f
 
 ### 2.1 Hosting
 
-The service is one Cloudflare Worker on the Workers Paid plan. Each deployment binds it to a custom domain of its own choosing in the Cloudflare dashboard. It caches results in the Workers Cache API (`caches.default`) of the data center that serves the request.
+The service is one Cloudflare Worker, on either the Free or the Paid plan (D1). Each deployment binds it to a custom domain of its own choosing in the Cloudflare dashboard. It caches results in the Workers Cache API (`caches.default`) of the data center that serves the request.
 
 ### 2.2 Crates
 
@@ -360,7 +360,7 @@ Errors are `text/plain; charset=utf-8` with a one-line body that says what went 
 
 ## Appendix A. Resolved Decisions
 
-- **D1. Workers Paid, not Free (2026-12-20).** The Free plan's 10 ms of CPU per request cannot fit image decode and encode. Paid costs $5 a month and allows up to 5 minutes per request, with 30 million CPU-ms included each month.
+- **D1. Workers Free is supported, and Paid is the fallback (2026-12-20, amended 2026-12-27).** This first required Paid, on the reasoning that the Free plan's documented 10 ms of CPU per request cannot fit image decode and encode. In practice the author's deployment has run on Free since release without issues. That is experience with one deployment's traffic, not a measurement of Worker CPU, and the native timings in the README are mostly over 10 ms, so Cloudflare may still stop a heavy request with error 1102. Paid costs $5 a month and allows up to 5 minutes per request, with 30 million CPU-ms included each month.
 - **D2. Rust on Workers, not the Cloudflare Images binding.** Cloudflare Images can round corners with overlay masks and is cheap at low volume. But it offers no choice of resampling algorithms and no path to custom effects, and its binding is shaped for JavaScript. Rust gives full control and fits the CPU budget.
 - **D3. Options in the path before the source, not in a query string.** A source URL's own query string would make a trailing `?options` ambiguous. Options first and source last keeps the source verbatim, as imgproxy and Cloudflare Images do.
 - **D4. Allowlist instead of an open proxy, with signed URLs deferred.** Hand-written README markdown can't easily carry signatures, and the allowlist covers the primary use case. Entries can be path-scoped so that `raw.githubusercontent.com` is limited to the owner's own repositories. `github.com/user-attachments/` and `avatars.githubusercontent.com` are not owner-scoped. That's accepted, because both serve only GitHub-hosted uploads and avatars.
