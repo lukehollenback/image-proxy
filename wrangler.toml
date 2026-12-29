@@ -11,4 +11,4 @@ keep_vars = true
 workers_dev = false
 
 [build]
-command = "cargo install -q worker-build@^0.9 && cd crates/worker && worker-build --release"
+command = "cargo install -q worker-build@^0.10 && cd crates/worker && worker-build --release"
