@@ -124,6 +124,7 @@ When a change touches decoding, resizing, or encoding, run the profiler natively
 
 - **`.dev.vars` is read only at startup.** Restart `wrangler dev` after editing it, or requests keep the old allowlist.
 - **Cargo's resolver honors `rust-version`.** With `resolver = "3"`, a low `rust-version` silently holds dependencies back. A `rust-version` of 1.85 kept `worker` at 0.8, which `worker-build` 0.9 refuses to build. Keep `rust-version` at the toolchain actually used.
+- **`worker` and `worker-build` move together.** `worker-build` 0.9 refuses to build `worker` 0.10, and pull request checks don't run the wrangler build, so a Dependabot bump of `worker` passes CI and then fails the deploy. Change the `worker-build` version in `wrangler.toml` in the same pull request, and run the smoke test above.
 - **Wikimedia returns 429 to `curl`'s default User-Agent** but serves the Worker's fetch. Its original-size files are often over 16 megapixels, so they return 422 at full size and work with a small `w` (spec §5.7). `Fronalpstock_big.jpg` (45 MP) is a good large-source test. Use its `/thumb/…/1280px-…` URLs for ordinary photo tests.
 - **Default PNG compression was the bottleneck,** about 2 s for a full-size rounded photo. Check encoding time before blaming decode or resize.
 - **Smaller decodes aren't always faster.** zune-jpeg's half-scale path measured slower than a full decode for baseline JPEGs in every chroma subsampling, so §5.7 uses it only to fit the memory cap. Time each decode stage before assuming a reduction pays.

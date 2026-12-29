@@ -13,4 +13,4 @@ crate-type = ["cdylib"]
 futures-util = "0.3.34"
 image-proxy-core = { version = "0.1.0", path = "../core" }
 url = "2.5.9"
-worker = "0.9"
+worker = "0.10"
